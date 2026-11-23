@@ -37,12 +37,12 @@ ServiceDep = Annotated[FireflyService, Depends(get_service)]
 
 
 @router.post("/{device_name}/slots:update", response_model=CommandResponse)
-def update_firefly_slots(
+async def update_firefly_slots(
     device_name: str,
     body: UpdateFireflySlotsRequest,
     service: ServiceDep,
 ) -> dict:
-    return service.update_slots(
+    return await service.update_slots(
         device_name=device_name,
         slots_in=[
             {
@@ -59,12 +59,12 @@ def update_firefly_slots(
 
 
 @router.post("/{device_name}/slots:update-all", response_model=CommandResponse)
-def update_all_slots(
+async def update_all_slots(
     device_name: str,
     body: UpdateAllSlotsRequest,
     service: ServiceDep,
 ) -> dict:
-    return service.update_all_slots(
+    return await service.update_all_slots(
         device_name=device_name,
         state_name=body.state_name,
         pattern=body.pattern,
@@ -75,12 +75,12 @@ def update_all_slots(
 
 
 @router.post("/{device_name}/load-slots", response_model=CommandResponse)
-def load_slots(
+async def load_slots(
     device_name: str,
     body: LoadSlotsRequest,
     service: ServiceDep,
 ) -> dict:
-    return service.load_slots(
+    return await service.load_slots(
         device_name=device_name,
         segments_in=[
             {

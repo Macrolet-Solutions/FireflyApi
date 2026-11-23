@@ -1,9 +1,11 @@
 """High-level operations used by the HTTP layer (§4 module layout).
 
 The service translates HTTP request data into actor messages, waits
-synchronously on the actor's result future (§8 ACK-waiting semantics),
-and raises :class:`FireflyError` subclasses with the standardized
-``errorCode`` tokens expected by §8.4 / §9.
+for the actor's result future (§8 ACK-waiting semantics), and raises
+:class:`FireflyError` subclasses with the standardized ``errorCode``
+tokens expected by §8.4 / §9. Database work and the actor hand-off run
+on a worker thread. The ack wait is awaited on the event loop, so that
+thread is free while the device ack is outstanding.
 
 This module **does not** depend on FastAPI; route handlers in
 :mod:`firefly_api.api` translate :class:`FireflyError` exceptions into
@@ -12,8 +14,9 @@ the HTTP response envelope.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
+from concurrent.futures import Future
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -67,7 +70,7 @@ class FireflyService:
 
     # ----------------------------------------------------- public API (§8) ----
 
-    def update_slots(
+    async def update_slots(
         self,
         *,
         device_name: str,
@@ -75,22 +78,26 @@ class FireflyService:
         timeout_ms: int | None,
         client_request_id: str | None,
     ) -> dict:
-        self._ensure_broker_connected()
-        actor, device = self._lookup_actor_by_name(device_name)
+        def submit() -> tuple[Future, int]:
+            self._ensure_broker_connected()
+            actor, device = self._lookup_actor_by_name(device_name)
 
-        slots = self._build_update_slots_from_external(device, slots_in)
-        per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
+            slots = self._build_update_slots_from_external(device, slots_in)
+            per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
 
-        future: Future = Future()
-        actor.tell(
-            {
-                "type": "submit_update_slot_state",
-                "slots": slots,
-                "timeout_ms": per_attempt_ms,
-                "result_future": future,
-            }
-        )
-        outcome = self._await_outcome(future, per_attempt_ms)
+            future: Future = Future()
+            actor.tell(
+                {
+                    "type": "submit_update_slot_state",
+                    "slots": slots,
+                    "timeout_ms": per_attempt_ms,
+                    "result_future": future,
+                }
+            )
+            return future, per_attempt_ms
+
+        future, per_attempt_ms = await asyncio.to_thread(submit)
+        outcome = await self._await_outcome(future, per_attempt_ms)
         return {
             "deviceName": device_name,
             "status": "updated",
@@ -99,7 +106,7 @@ class FireflyService:
             "clientRequestId": client_request_id,
         }
 
-    def update_all_slots(
+    async def update_all_slots(
         self,
         *,
         device_name: str,
@@ -109,24 +116,28 @@ class FireflyService:
         timeout_ms: int | None,
         client_request_id: str | None,
     ) -> dict:
-        self._ensure_broker_connected()
-        actor, _device = self._lookup_actor_by_name(device_name)
-        self._ensure_state_exists(state_name)
-        pattern_int = pattern_from_public_name(pattern)
-        per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
+        def submit() -> tuple[Future, int]:
+            self._ensure_broker_connected()
+            actor, _device = self._lookup_actor_by_name(device_name)
+            self._ensure_state_exists(state_name)
+            pattern_int = pattern_from_public_name(pattern)
+            per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
 
-        future: Future = Future()
-        actor.tell(
-            {
-                "type": "submit_update_all_slots",
-                "to_state": state_name,
-                "pattern": int(pattern_int),
-                "pattern_value": pattern_value,
-                "timeout_ms": per_attempt_ms,
-                "result_future": future,
-            }
-        )
-        outcome = self._await_outcome(future, per_attempt_ms)
+            future: Future = Future()
+            actor.tell(
+                {
+                    "type": "submit_update_all_slots",
+                    "to_state": state_name,
+                    "pattern": int(pattern_int),
+                    "pattern_value": pattern_value,
+                    "timeout_ms": per_attempt_ms,
+                    "result_future": future,
+                }
+            )
+            return future, per_attempt_ms
+
+        future, per_attempt_ms = await asyncio.to_thread(submit)
+        outcome = await self._await_outcome(future, per_attempt_ms)
         return {
             "deviceName": device_name,
             "status": "updated",
@@ -135,29 +146,33 @@ class FireflyService:
             "clientRequestId": client_request_id,
         }
 
-    def load_slots(
+    async def load_slots(
         self,
         *,
         device_name: str,
         segments_in: list[dict],
     ) -> dict:
-        self._ensure_broker_connected()
-        actor, device = self._lookup_actor_by_name(device_name)
-        with self._session_factory() as db:
-            slots_repo.replace_dynamic_segments(db, device.id, segments_in)
-            init_slots = self._build_init_slots(db, device.id)
+        def submit() -> tuple[Future, int]:
+            self._ensure_broker_connected()
+            actor, device = self._lookup_actor_by_name(device_name)
+            with self._session_factory() as db:
+                slots_repo.replace_dynamic_segments(db, device.id, segments_in)
+                init_slots = self._build_init_slots(db, device.id)
 
-        per_attempt_ms = self._settings.ack_timeout_ms
-        future: Future = Future()
-        actor.tell(
-            {
-                "type": "submit_load_slots",
-                "init_slots": init_slots,
-                "timeout_ms": per_attempt_ms,
-                "result_future": future,
-            }
-        )
-        outcome = self._await_outcome(future, per_attempt_ms)
+            per_attempt_ms = self._settings.ack_timeout_ms
+            future: Future = Future()
+            actor.tell(
+                {
+                    "type": "submit_load_slots",
+                    "init_slots": init_slots,
+                    "timeout_ms": per_attempt_ms,
+                    "result_future": future,
+                }
+            )
+            return future, per_attempt_ms
+
+        future, per_attempt_ms = await asyncio.to_thread(submit)
+        outcome = await self._await_outcome(future, per_attempt_ms)
         return {
             "deviceName": device_name,
             "status": "loaded",
@@ -181,38 +196,46 @@ class FireflyService:
 
     # ----------------------------------------------------- admin (§9.4-§9.6) ----
 
-    def reinitialize(self, *, device_id: int, timeout_ms: int | None) -> dict:
-        self._ensure_broker_connected()
-        actor, device = self._lookup_actor_by_id(device_id)
-        per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
+    async def reinitialize(self, *, device_id: int, timeout_ms: int | None) -> dict:
+        def submit() -> tuple[Future, int, int]:
+            self._ensure_broker_connected()
+            actor, device = self._lookup_actor_by_id(device_id)
+            per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
 
-        future: Future = Future()
-        actor.tell(
-            {
-                "type": "submit_reinitialize",
-                "timeout_ms": per_attempt_ms,
-                "result_future": future,
-            }
-        )
-        outcome = self._await_outcome(future, per_attempt_ms)
+            future: Future = Future()
+            actor.tell(
+                {
+                    "type": "submit_reinitialize",
+                    "timeout_ms": per_attempt_ms,
+                    "result_future": future,
+                }
+            )
+            return future, per_attempt_ms, device.id
+
+        future, per_attempt_ms, resolved_device_id = await asyncio.to_thread(submit)
+        outcome = await self._await_outcome(future, per_attempt_ms)
         return {
-            "deviceId": device.id,
+            "deviceId": resolved_device_id,
             "status": "reinitialized",
             "eventId": outcome.event_id,
             "currentTaskId": outcome.task_id,
         }
 
-    def reset(self, *, device_id: int) -> dict:
-        self._ensure_broker_connected()
-        actor, device = self._lookup_actor_by_id(device_id)
+    async def reset(self, *, device_id: int) -> dict:
+        def submit() -> tuple[Future, int]:
+            self._ensure_broker_connected()
+            actor, device = self._lookup_actor_by_id(device_id)
 
-        future: Future = Future()
-        actor.tell({"type": "reset", "result_future": future})
+            future: Future = Future()
+            actor.tell({"type": "reset", "result_future": future})
+            return future, device.id
+
         # The reset future resolves as soon as the publish hands off; a
         # generous wallclock cap is fine.
-        outcome = self._await_outcome(future, timeout_ms=2000)
+        future, resolved_device_id = await asyncio.to_thread(submit)
+        outcome = await self._await_outcome(future, timeout_ms=2000)
         return {
-            "deviceId": device.id,
+            "deviceId": resolved_device_id,
             "status": "reset_published",
             "eventId": outcome.event_id,
         }
@@ -242,30 +265,34 @@ class FireflyService:
         actor_status = self._registry.stop_actor_for_device(device.name)
         return {"deviceId": device.id, "actorStatus": actor_status}
 
-    def test_slot_update(
+    async def test_slot_update(
         self,
         *,
         device_id: int,
         slots_in: list[dict],
         timeout_ms: int | None,
     ) -> dict:
-        self._ensure_broker_connected()
-        actor, device = self._lookup_actor_by_id(device_id)
-        slots = self._build_update_slots_from_internal(device, slots_in)
-        per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
+        def submit() -> tuple[Future, int, str]:
+            self._ensure_broker_connected()
+            actor, device = self._lookup_actor_by_id(device_id)
+            slots = self._build_update_slots_from_internal(device, slots_in)
+            per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
 
-        future: Future = Future()
-        actor.tell(
-            {
-                "type": "submit_update_slot_state",
-                "slots": slots,
-                "timeout_ms": per_attempt_ms,
-                "result_future": future,
-            }
-        )
-        outcome = self._await_outcome(future, per_attempt_ms)
+            future: Future = Future()
+            actor.tell(
+                {
+                    "type": "submit_update_slot_state",
+                    "slots": slots,
+                    "timeout_ms": per_attempt_ms,
+                    "result_future": future,
+                }
+            )
+            return future, per_attempt_ms, device.name
+
+        future, per_attempt_ms, device_name = await asyncio.to_thread(submit)
+        outcome = await self._await_outcome(future, per_attempt_ms)
         return {
-            "deviceName": device.name,
+            "deviceName": device_name,
             "status": "updated",
             "eventId": outcome.event_id,
             "currentTaskId": outcome.task_id,
@@ -444,14 +471,19 @@ class FireflyService:
     def _snapshot(self, actor) -> dict:
         return actor.ask({"type": "get_snapshot"}, timeout=2.0)
 
-    def _await_outcome(self, future: Future, timeout_ms: int) -> CommandSuccess:
-        """Wait on the actor's outcome and translate failures to FireflyError."""
+    async def _await_outcome(self, future: Future, timeout_ms: int) -> CommandSuccess:
+        """Wait on the actor's outcome without holding a worker thread."""
         wallclock_s = (
             timeout_ms * (self._settings.ack_max_retries + 1) / 1000.0 + 2.0
         )
+        # shield keeps a timeout from cancelling the actor's future. The
+        # actor still owns that future and completes it on ack or failure.
         try:
-            outcome: CommandOutcome = future.result(timeout=wallclock_s)
-        except FuturesTimeoutError as exc:
+            outcome: CommandOutcome = await asyncio.wait_for(
+                asyncio.shield(asyncio.wrap_future(future)),
+                wallclock_s,
+            )
+        except TimeoutError as exc:
             # The actor's own timer should have fired before this. If we hit
             # this path, something deeper is wrong; surface as 504.
             raise FireflyServiceError(

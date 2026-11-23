@@ -33,26 +33,26 @@ def stop_actor(device_id: int, service: ServiceDep) -> dict:
 
 
 @router.post(":reinitialize", response_model=ReinitializeResponse)
-def reinitialize(
+async def reinitialize(
     device_id: int,
     body: ReinitializeRequest,
     service: ServiceDep,
 ) -> dict:
-    return service.reinitialize(device_id=device_id, timeout_ms=body.timeout_ms)
+    return await service.reinitialize(device_id=device_id, timeout_ms=body.timeout_ms)
 
 
 @router.post(":reset", response_model=ResetResponse)
-def reset(device_id: int, service: ServiceDep) -> dict:
-    return service.reset(device_id=device_id)
+async def reset(device_id: int, service: ServiceDep) -> dict:
+    return await service.reset(device_id=device_id)
 
 
 @router.post("/slots:test", response_model=TestSlotsResponse)
-def slots_test(
+async def slots_test(
     device_id: int,
     body: TestSlotsRequest,
     service: ServiceDep,
 ) -> dict:
-    return service.test_slot_update(
+    return await service.test_slot_update(
         device_id=device_id,
         slots_in=[
             {

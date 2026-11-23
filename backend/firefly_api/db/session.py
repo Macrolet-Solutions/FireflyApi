@@ -22,9 +22,15 @@ def create_engine_for_url(url: str) -> Engine:
         @event.listens_for(engine, "connect")
         def _enable_sqlite_fk(dbapi_conn, _record):  # noqa: ANN001
             cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA busy_timeout=5000")
             cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.close()
 
+        # Enable WAL journal mode
+        with engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+            
     return engine
 
 
