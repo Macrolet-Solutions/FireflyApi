@@ -15,6 +15,12 @@ def list_all(db: Session) -> list[FireflyDevice]:
     return list(db.scalars(select(FireflyDevice).order_by(FireflyDevice.id)))
 
 
+def awaiting_segments(db: Session, name: str) -> bool:
+    return db.scalar(
+        select(FireflyDevice.id).where(FireflyDevice.name == name, ~FireflyDevice.segments.any())
+    ) is not None
+
+
 def get_by_id(db: Session, device_id: int) -> FireflyDevice:
     device = db.get(FireflyDevice, device_id)
     if device is None:

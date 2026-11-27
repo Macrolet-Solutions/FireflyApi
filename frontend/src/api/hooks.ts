@@ -130,6 +130,16 @@ export function useDeviceStatus(name: string | undefined) {
   });
 }
 
+export function useBatteryHistory(deviceId: number, endAt: string | null) {
+  return useQuery({
+    queryKey: ["battery-history", deviceId, endAt],
+    queryFn: () => api.get<import("./types").BatteryWindow>(
+      `${ADMIN}/fireflies/${deviceId}/battery-history${endAt ? `?endAt=${encodeURIComponent(endAt)}` : ""}`,
+    ),
+    refetchInterval: endAt === null ? 60_000 : false,
+  });
+}
+
 export function useStartActor() {
   const qc = useQueryClient();
   return useMutation({

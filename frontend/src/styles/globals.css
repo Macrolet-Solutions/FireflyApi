@@ -36,6 +36,9 @@ body {
 .status-dot.register_error {
   background: var(--mantine-color-orange-5);
 }
+.status-dot.awaiting_segments {
+  background: var(--mantine-color-blue-5);
+}
 
 /* Subtle hover lift on cards. */
 .hover-lift {

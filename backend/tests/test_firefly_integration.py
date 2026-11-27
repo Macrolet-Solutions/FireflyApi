@@ -9,7 +9,6 @@ registration -> init-slots ACK lifecycle produces the expected
 from __future__ import annotations
 
 import json
-import time
 from typing import Any
 
 import pykka
@@ -18,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from firefly_api.db.models import (
+    BatterySample,
     FireflyDevice,
     FireflyEvent,
     FireflyLedState,
@@ -25,25 +25,16 @@ from firefly_api.db.models import (
     FireflySlot,
     MqttBroker,
 )
-from firefly_api.firefly.actors import ActorRegistry, ActorStatus, RuntimeSettings
+from firefly_api.firefly.actors import ActorRegistry, CommandSuccess, RuntimeSettings
 from firefly_api.firefly.events import DbEventLog, EventType
 from firefly_api.firefly.protocol import (
     ack_topic,
     keepalive_topic,
 )
-from firefly_api.firefly.protocol.topics import register_request_topic
-from tests.firefly_helpers import FakeMqttClient
+from tests.firefly_helpers import FakeMqttClient, submit_command
 
 
 VERSION = "v01.04"
-
-
-def _last_for(mqtt: FakeMqttClient, device_name: str, suffix: str) -> dict[str, Any]:
-    marker = f"/{device_name}/"
-    for topic, raw in reversed(mqtt.published):
-        if marker in topic and topic.endswith(suffix):
-            return json.loads(raw.decode("utf-8"))
-    raise AssertionError(f"no publish for {device_name} suffix {suffix!r}")
 
 
 @pytest.fixture(autouse=True)
@@ -85,15 +76,6 @@ def _seed(db: Session) -> FireflyDevice:
     return device
 
 
-def _wait_until(predicate, timeout_s: float = 2.0) -> None:  # noqa: ANN001
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.01)
-    raise AssertionError("Timed out waiting for predicate")
-
-
 def test_full_registration_lifecycle_writes_expected_event_rows(
     session_factory: sessionmaker[Session],
 ) -> None:
@@ -103,7 +85,7 @@ def test_full_registration_lifecycle_writes_expected_event_rows(
 
     settings = RuntimeSettings(
         firefly_interface_version=VERSION,
-        ack_timeout_ms=200,
+        ack_timeout_ms=5000,
         ack_max_retries=0,
         keepalive_disconnect_after_seconds=60.0,
     )
@@ -117,47 +99,40 @@ def test_full_registration_lifecycle_writes_expected_event_rows(
     )
     reg.start_all()
     try:
-        # Boot publishes init-slots; ACK it.
-        _wait_until(
-            lambda: any(t.endswith("/init-slots") for t in mqtt.topics())
-        )
-        init_event_id = _last_for(mqtt, "FF01", "/init-slots")["event-id"]
-
-        ack_payload = json.dumps({"event-id": init_event_id}).encode()
-        mqtt.inject(ack_topic(VERSION, "FF01"), ack_payload)
-
         actor = reg.get_actor("FF01")
         assert actor is not None
-        _wait_until(
-            lambda: actor.ask({"type": "get_snapshot"}, timeout=2.0)["status"]
-            == ActorStatus.ONLINE.value
+        mqtt.register_device(VERSION, "FF01")
+        snap = actor.ask({"type": "get_snapshot"}, timeout=2)
+        assert snap["pending_command_type"] == "register_response"
+        ack = ack_topic(VERSION, "FF01")
+        registration = mqtt.last_payload("/register-resp")
+        mqtt.inject(ack, json.dumps({"event-id": registration["event-id"]}).encode())
+        mqtt.inject(keepalive_topic(VERSION, "FF01"),
+                   b'{"batt-v":12.345,"batt-soc":0,"batt-wh":1.234,"curr-task-id":"other","free-mem":180000}')
+        snap = actor.ask({"type": "get_snapshot"}, timeout=2)
+        assert snap["fsm"] == "idle"
+        assert snap["current_task_id"] is None
+        assert snap["telemetry"]["reported_task_id"] == "other"
+        assert snap["telemetry"]["free_memory"] == 180000
+        mqtt.inject(keepalive_topic(VERSION, "FF01"), b'{"batt-v":null,"curr-task-id":null}')
+        latest = actor.ask({"type": "get_snapshot"}, timeout=2)
+        assert latest["telemetry"]["batt_v"] is None
+        assert latest["telemetry"]["batt_wh"] is None
+        future = submit_command(actor, "submit_reinitialize")
+        init = mqtt.last_payload("/init-slots")
+        mqtt.inject(ack, json.dumps({"event-id": init["event-id"]}).encode())
+        assert future.result(timeout=2) == CommandSuccess(
+            event_id=init["event-id"], task_id=init["task-id"]
         )
-
-        # Send a keepalive too.
-        mqtt.inject(keepalive_topic(VERSION, "FF01"), b"{}")
-
-        # Drive a fresh registration cycle.
-        reg_payload = json.dumps(
-            {
-                "firmware-version": "1.0",
-                "device-id": "FF01",
-                "device-mac": "AABBCCDDEEFF",
-            }
-        ).encode()
-        mqtt.inject(register_request_topic(VERSION), reg_payload)
-
-        # Wait until the actor has processed both messages.
-        _wait_until(
-            lambda: actor.ask({"type": "get_snapshot"}, timeout=2.0)["firmware_version"]
-            == "1.0"
-        )
-
-        # Give the DB writer a moment to flush.
-        time.sleep(0.05)
     finally:
         reg.stop_all()
 
     with session_factory() as db:
+        samples = db.scalars(select(BatterySample).order_by(BatterySample.id)).all()
+        assert [(s.device_id, s.batt_v, s.batt_soc, s.batt_wh) for s in samples] == [
+            (device_id, 12.345, 0, 1.234), (device_id, None, None, None),
+        ]
+        assert samples[0].received_at == snap["last_keepalive_at"].replace(tzinfo=None)
         rows = (
             db.scalars(
                 select(FireflyEvent)
@@ -167,8 +142,8 @@ def test_full_registration_lifecycle_writes_expected_event_rows(
             .all()
         )
     types = [r.event_type for r in rows]
-    assert EventType.INIT_SLOTS_SENT in types
-    assert EventType.ACK_RECEIVED in types
+    assert types.count(EventType.INIT_SLOTS_SENT) == 1
+    assert types.count(EventType.ACK_RECEIVED) == 2
     assert EventType.KEEPALIVE_RECEIVED in types
     assert EventType.REGISTER_REQUEST_RECEIVED in types
     assert EventType.REGISTER_RESPONSE_SENT in types

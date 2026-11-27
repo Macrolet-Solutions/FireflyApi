@@ -5,20 +5,26 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
+from sqlalchemy.orm import Session
 
+from firefly_api.db.repositories.devices import awaiting_segments
+from firefly_api.db.session import get_db
+from firefly_api.firefly.actors import ActorStatus
 from firefly_api.firefly.service import FireflyService
 from firefly_api.schemas.public import (
     CommandResponse,
+    CommandOptions,
     DeviceStatusResponse,
     LoadSlotsRequest,
     UpdateAllSlotsRequest,
     UpdateFireflySlotsRequest,
+    UpdateSubslotRequest,
 )
 
 router = APIRouter(prefix="/fireflies", tags=["public:fireflies"])
 
 
-async def get_service(request: Request) -> FireflyService:
+def get_service(request: Request) -> FireflyService:
     service: FireflyService | None = getattr(request.app.state, "firefly_service", None)
     if service is None:
         # Phase 1 startup mode (no actor runtime) has no service. Tests
@@ -44,15 +50,9 @@ async def update_firefly_slots(
 ) -> dict:
     return await service.update_slots(
         device_name=device_name,
-        slots_in=[
-            {
-                "external_slot_id": s.external_slot_id,
-                "state_name": s.state_name,
-                "pattern": s.pattern,
-                "pattern_value": s.pattern_value,
-            }
-            for s in body.slots
-        ],
+        slots_in=[s.model_dump() for s in body.slots],
+        alt_slots_in=[s.model_dump() for s in body.alt_slots],
+        turn_off_rest=body.turn_off_rest,
         timeout_ms=body.timeout_ms,
         client_request_id=body.client_request_id,
     )
@@ -82,26 +82,36 @@ async def load_slots(
 ) -> dict:
     return await service.load_slots(
         device_name=device_name,
-        segments_in=[
-            {
-                "channel_num": segment.channel_num,
-                "segment_num_in_channel": segment.segment_num_in_channel,
-                "slots": [
-                    {
-                        "external_slot_id": slot.external_slot_id,
-                        "num_leds": slot.num_leds,
-                    }
-                    for slot in segment.slots
-                ],
-            }
-            for segment in body.segments
-        ],
+        segments_in=[s.model_dump() for s in body.segments],
+        timeout_ms=body.timeout_ms,
+        client_request_id=body.client_request_id,
     )
+
+
+@router.post("/{device_name}/extend-slots", response_model=CommandResponse)
+async def extend_slots(device_name: str, body: LoadSlotsRequest, service: ServiceDep) -> dict:
+    return await service.load_slots(
+        device_name=device_name, segments_in=[s.model_dump() for s in body.segments],
+        extend=True, timeout_ms=body.timeout_ms, client_request_id=body.client_request_id,
+    )
+
+
+@router.post("/{device_name}/release-slots", response_model=CommandResponse)
+async def release_slots(device_name: str, service: ServiceDep, body: CommandOptions | None = None) -> dict:
+    return await service.release_slots(device_name=device_name, **(body or CommandOptions()).model_dump())
+
+
+@router.post("/{device_name}/update-subslot", response_model=CommandResponse)
+async def update_subslot(device_name: str, body: UpdateSubslotRequest, service: ServiceDep) -> dict:
+    return await service.update_subslot(device_name=device_name, **body.model_dump())
 
 
 @router.get("/{device_name}/status", response_model=DeviceStatusResponse)
 def get_device_status(
     device_name: str,
-    service: ServiceDep,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
 ) -> dict:
-    return service.get_device_status(device_name=device_name)
+    if getattr(request.app.state, "firefly_service", None) is None and awaiting_segments(db, device_name):
+        return {"deviceName": device_name, "status": ActorStatus.AWAITING_SEGMENTS.value}
+    return get_service(request).get_device_status(device_name=device_name)

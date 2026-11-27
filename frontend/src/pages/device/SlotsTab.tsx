@@ -39,6 +39,7 @@ import type {
   FireflySegment,
   FireflySlot,
   FireflySlotImportRow,
+  SlotLayout,
 } from "@/api/types";
 import { ErrorAlert } from "@/components/ErrorAlert";
 import { AdminOnly } from "@/auth/AuthContext";
@@ -54,6 +55,7 @@ interface Props {
 const EXTERNAL_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 interface SlotCreateForm {
+  layout: SlotLayout;
   segment_id: string;
   external_slot_id: string;
   label: string;
@@ -68,6 +70,7 @@ interface SlotEditForm {
 }
 
 type SlotSortKey =
+  | "layout"
   | "slot_index"
   | "external_slot_id"
   | "segment_id"
@@ -76,6 +79,7 @@ type SlotSortKey =
   | "label";
 
 const SLOT_COLUMNS: { key: SlotSortKey; label: string }[] = [
+  { key: "layout", label: "Layout" },
   { key: "slot_index", label: "slot_index" },
   { key: "external_slot_id", label: "External slot id" },
   { key: "segment_id", label: "Segment" },
@@ -91,6 +95,7 @@ const SLOT_WORKBOOK_HEADERS = [
   "segment_num_in_channel",
   "segment_position",
   "num_leds",
+  "layout",
 ] as const;
 
 function compareSlotValues(
@@ -123,6 +128,7 @@ function buildSlotsWorkbookData(
         segment?.segment_num_in_channel ?? "",
         slot.segment_position,
         slot.num_leds,
+        slot.layout,
       ];
     });
 
@@ -153,14 +159,15 @@ function parseSlotWorkbookRows(rows: unknown[][]): FireflySlotImportRow[] {
       : workbookCellText(header)),
   );
   const expectedHeaders = [...SLOT_WORKBOOK_HEADERS];
-  if (headers.join(",") !== expectedHeaders.join(",")) {
+  const legacy = headers.join(",") === expectedHeaders.slice(0, -1).join(",");
+  if (!legacy && headers.join(",") !== expectedHeaders.join(",")) {
     throw new Error(`Workbook headers must be: ${expectedHeaders.join(",")}.`);
   }
 
   return nonEmptyRows.slice(1).map((row, index) => {
     const rowNumber = index + 2;
-    if (row.length !== expectedHeaders.length) {
-      throw new Error(`Row ${rowNumber}: expected ${expectedHeaders.length} columns.`);
+    if (row.length !== headers.length) {
+      throw new Error(`Row ${rowNumber}: expected ${headers.length} columns.`);
     }
 
     const externalSlotId = workbookCellText(row[0]);
@@ -169,7 +176,12 @@ function parseSlotWorkbookRows(rows: unknown[][]): FireflySlotImportRow[] {
     }
 
     const label = workbookCellText(row[1]);
+    const layout = legacy ? "main" : workbookCellText(row[6]);
+    if (layout !== "main" && layout !== "alt") {
+      throw new Error(`Row ${rowNumber}: layout must be main or alt.`);
+    }
     return {
+      layout,
       external_slot_id: externalSlotId,
       label: label || null,
       channel_num: parsePositiveInt(row[2], rowNumber, "channel_num"),
@@ -267,6 +279,7 @@ export function SlotsTab({ deviceId }: Props) {
           { width: 24 },
           { width: 18 },
           { width: 12 },
+          { width: 10 },
         ],
       }).toFile(`firefly-${deviceId}-slots.xlsx`);
     } catch (error) {
@@ -313,7 +326,7 @@ export function SlotsTab({ deviceId }: Props) {
       const parsedSlots = parseSlotWorkbookRows(await readSheet(file));
       if (
         !confirm(
-          `Replace all current slots with ${parsedSlots.length} slots from ${file.name}?`,
+          `Replace BOTH layouts on this device with ${parsedSlots.length} slots from ${file.name}? Slots absent from the workbook will be removed.`,
         )
       ) {
         return;
@@ -339,8 +352,7 @@ export function SlotsTab({ deviceId }: Props) {
         <div>
           <Title order={4}>Slots</Title>
           <Text size="sm" c="dimmed">
-            Logical addressable slots within segments. Sent to the firmware via{" "}
-            <code>init-slots</code>.
+            Main slots map boxes; alternative slots map barcode positions on the same LEDs.
           </Text>
         </div>
         <Group gap="xs">
@@ -440,7 +452,7 @@ export function SlotsTab({ deviceId }: Props) {
             <Table.Tbody>
               {visibleSlots.length === 0 && (
                 <Table.Tr>
-                  <Table.Td colSpan={7}>
+                  <Table.Td colSpan={SLOT_COLUMNS.length + 1}>
                     <Text c="dimmed" size="sm" ta="center" py="lg">
                       {slots.length === 0
                         ? "No slots configured."
@@ -453,6 +465,7 @@ export function SlotsTab({ deviceId }: Props) {
                 const isDynamic = segmentById.get(slot.segment_id)?.mode === "dynamic";
                 return (
                 <Table.Tr key={slot.id}>
+                  <Table.Td>{slot.layout}</Table.Td>
                   <Table.Td>
                     <Badge variant="default">#{slot.slot_index}</Badge>
                   </Table.Td>
@@ -579,6 +592,7 @@ interface CreateDialogProps {
   onClose: () => void;
   segments: { value: string; label: string }[];
   onSubmit: (vals: {
+    layout: SlotLayout;
     segment_id: number;
     external_slot_id: string;
     label: string | null;
@@ -595,6 +609,7 @@ function SlotCreateDialog({
 }: CreateDialogProps) {
   const form = useForm<SlotCreateForm>({
     initialValues: {
+      layout: "main",
       segment_id: segments[0]?.value ?? "",
       external_slot_id: "",
       label: "",
@@ -614,6 +629,7 @@ function SlotCreateDialog({
   useEffect(() => {
     if (opened) {
       form.setValues({
+        layout: "main",
         segment_id: segments[0]?.value ?? "",
         external_slot_id: "",
         label: "",
@@ -629,6 +645,7 @@ function SlotCreateDialog({
       <form
         onSubmit={form.onSubmit(async (v) => {
           await onSubmit({
+            layout: v.layout,
             segment_id: Number(v.segment_id),
             external_slot_id: v.external_slot_id.trim(),
             label: v.label.trim() || null,
@@ -638,6 +655,10 @@ function SlotCreateDialog({
         })}
       >
         <Stack>
+          <Select label="Layout" data={[
+            { value: "main", label: "Main (boxes)" },
+            { value: "alt", label: "Alternative (barcodes)" },
+          ]} allowDeselect={false} {...form.getInputProps("layout")} />
           <Select
             label="Segment"
             data={segments}
@@ -714,7 +735,7 @@ function SlotEditDialog({ editing, onClose, onSubmit }: EditDialogProps) {
     <Modal
       opened={!!editing}
       onClose={onClose}
-      title={editing ? `Edit slot ${editing.external_slot_id}` : ""}
+      title={editing ? `Edit ${editing.layout} slot ${editing.external_slot_id}` : ""}
       centered
     >
       <form

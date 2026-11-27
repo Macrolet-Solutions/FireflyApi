@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from firefly_api.db.models import FireflyEvent
+from firefly_api.db.models import BatterySample, FireflyEvent
 from firefly_api.firefly.retention import RetentionJob
 
 
@@ -73,3 +73,15 @@ def test_start_and_stop_lifecycle(session_factory: sessionmaker[Session]) -> Non
         job.stop()
     # Stopping twice is a no-op.
     job.stop()
+
+
+def test_custom_cutoff_applies_to_battery_and_events(session_factory, device):
+    with session_factory() as db:
+        for days in (4, 6):
+            event = _make_event(db, device["id"], days_old=days)
+            db.add(BatterySample(device_id=device["id"], received_at=event.created_at, batt_wh=days))
+        db.commit()
+    assert RetentionJob(session_factory, retention_days=5).purge_now() == 2
+    with session_factory() as db:
+        assert db.scalars(select(BatterySample.batt_wh)).all() == [4]
+        assert db.scalars(select(FireflyEvent.event_id)).all() == ["evt-4"]

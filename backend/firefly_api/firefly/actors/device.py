@@ -20,7 +20,7 @@ Inbound message shape (all are plain ``dict``):
 - ``{"type": "submit_update_all_slots", "to_state": str, "pattern": int,
    "pattern_value": int, "timeout_ms": int, "result_future": Future}``
 - ``{"type": "submit_reinitialize", "timeout_ms": int, "result_future": Future}``
-- ``{"type": "submit_load_slots", "init_slots": [...], "timeout_ms": int,
+- ``{"type": "submit_load_slots", "prepare_slots": callable, "timeout_ms": int,
     "result_future": Future}``
 - ``{"type": "reset", "result_future": Future}``
 - ``{"type": "get_snapshot"}`` -> returns dict (for tests + status endpoint)
@@ -33,18 +33,24 @@ import logging
 import threading
 import uuid
 from concurrent.futures import Future
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
 import pykka
+from sqlalchemy.exc import SQLAlchemyError
 
+from firefly_api.core.errors import ConflictError, FireflyError, ValidationFailedError
+from firefly_api.firefly.protocol.layouts import SlotLayouts
+from firefly_api.firefly.protocol.topics import compact_slots_topic, extend_slots_topic, release_slots_topic, update_subslot_topic
 from firefly_api.firefly.events import EventLog, EventRecord, EventType, NullEventLog
 from firefly_api.firefly.mqtt import MqttPublisher
 from firefly_api.firefly.protocol import (
     TASK_ID_RECOVERY_ERROR_CODES,
     InitSlotsSlot,
+    KeepaliveIn,
     LedStateOut,
     RegistrationRequestIn,
     SegmentOut,
@@ -66,6 +72,7 @@ class StateMachine(str, Enum):
     """§5.3 state machine state."""
 
     WAITING_ACK = "waiting_ack"
+    IDLE = "idle"
     ACTIVE = "active"
     OFFLINE = "offline"
 
@@ -77,6 +84,7 @@ class ActorStatus(str, Enum):
     ONLINE = "online"
     OFFLINE = "offline"
     REGISTER_ERROR = "register_error"
+    AWAITING_SEGMENTS = "awaiting_segments"
 
 
 class CommandType(str, Enum):
@@ -84,6 +92,9 @@ class CommandType(str, Enum):
     INIT_SLOTS = "init_slots"
     UPDATE_SLOT_STATE = "update_slot_state"
     UPDATE_ALL_SLOTS = "update_all_slots"
+    RELEASE = "release_slots"
+    EXTEND = "extend_slots"
+    SUBSLOT = "update_subslot"
 
 
 @dataclass(frozen=True)
@@ -96,6 +107,7 @@ class DeviceConfig:
     init_slots: tuple[InitSlotsSlot, ...] = ()
     registration_segments: tuple[SegmentOut, ...] = ()
     registration_states: tuple[LedStateOut, ...] = ()
+    alt_slots: tuple[InitSlotsSlot, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,6 +130,7 @@ class PendingCommand:
     retry_count: int = 0
     task_id: str | None = None  # task_id this command was published with
     result_future: Future | None = None
+    accept_layout: Callable[[], None] | None = None
 
 
 @dataclass
@@ -161,18 +174,21 @@ class FireflyDeviceActor(pykka.ThreadingActor):
 
         # State machine.
         self.fsm: StateMachine = StateMachine.OFFLINE
-        self.status: ActorStatus = ActorStatus.UNKNOWN
+        self.status = ActorStatus.UNKNOWN if config.registration_segments else ActorStatus.AWAITING_SEGMENTS
 
         # Session state.
         self.current_task_id: str | None = None
         self.pending_command: PendingCommand | None = None
         self.slot_states: dict[int, dict[str, Any]] = {}
+        self.alt_slot_states: dict[int, dict[str, Any]] = {}
+        self.subslot: dict | None = None
 
         # Registration metadata observed from the device.
         self.firmware_version: str | None = None
         self.mac_address: str | None = None
         self.registered_at: datetime | None = None
         self.last_keepalive_at: datetime | None = None
+        self.telemetry: KeepaliveIn | None = None
 
         # Timers.
         self._watchdog_timer: threading.Timer | None = None
@@ -181,12 +197,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
     # ----------------------------------------------------- lifecycle ----
 
     def on_start(self) -> None:
-        # §5.3 boot: if at least one slot is configured, publish init-slots;
-        # otherwise stay offline.
         self._arm_watchdog()
-        if self._config.init_slots:
-            self._start_init_slots_command(timeout_ms=self._settings.ack_timeout_ms)
-        # else: stay fsm/status = offline.
 
     def on_stop(self) -> None:
         self._cancel_watchdog()
@@ -241,6 +252,8 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         """Wipe per-session in-memory state (§5.3 Resetting / Hard reset)."""
         self.current_task_id = None
         self.slot_states = {}
+        self.alt_slot_states = {}
+        self.subslot = None
         self._cancel_command_timeout()
         self.pending_command = None
 
@@ -320,9 +333,10 @@ class FireflyDeviceActor(pykka.ThreadingActor):
     # ----------------------------------------------------- handlers ----
 
     def _handle_register_request(self, message: dict[str, Any]) -> None:
+        if "config" in message:
+            self._config = message["config"]
         request: RegistrationRequestIn = message["request"]
         request_version: str = message["request_version"]
-        now = datetime.now(timezone.utc)
 
         self._record(
             EventType.REGISTER_REQUEST_RECEIVED,
@@ -347,7 +361,11 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         self._clear_session()
         self.firmware_version = request.firmware_version
         self.mac_address = request.device_mac
-        self.registered_at = now
+
+        if not self._config.registration_segments:
+            self._publish_registration_error("No segments configured for this device.")
+            self._set_state(StateMachine.OFFLINE, ActorStatus.AWAITING_SEGMENTS)
+            return
 
         # Version mismatch -> register_error.
         if request_version != self._settings.firefly_interface_version:
@@ -392,8 +410,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
             max_retries=self._settings.ack_max_retries,
         )
         self._arm_command_timeout(event_id, self._settings.ack_timeout_ms)
-        self._set_state(StateMachine.WAITING_ACK)
-        # status: leave at unknown until init-slots is ACK'd.
+        self._set_state(StateMachine.WAITING_ACK, ActorStatus.UNKNOWN)
 
     def _publish_registration_error(self, description: str) -> None:
         event_id = str(uuid.uuid4())
@@ -437,14 +454,31 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         self.pending_command = None
 
         if pending.command_type is CommandType.REGISTER_RESPONSE:
-            # Per §5.3: if slots configured, proceed to init-slots.
-            if self._config.init_slots:
-                self._start_init_slots_command(timeout_ms=self._settings.ack_timeout_ms)
-            else:
-                self._set_state(StateMachine.OFFLINE, ActorStatus.OFFLINE)
+            self.registered_at = datetime.now(timezone.utc)
+            self._arm_watchdog()
+            self._set_state(StateMachine.IDLE, ActorStatus.ONLINE)
             return
 
-        if pending.command_type is CommandType.INIT_SLOTS:
+        if pending.accept_layout:
+            try:
+                pending.accept_layout()
+            except (FireflyError, SQLAlchemyError):
+                logger.exception("Could not reconcile acknowledged layout for %s", self._config.device_name)
+                self._clear_session()
+                self._set_state(StateMachine.OFFLINE, ActorStatus.OFFLINE)
+                if pending.result_future is not None:
+                    _fail_future(pending.result_future, CommandFailure(event_id, "layout_sync_failed",
+                                 "Device accepted the layout but local commit failed; register again."))
+                return
+
+        if pending.command_type is CommandType.RELEASE:
+            self._clear_session()
+            self._set_state(StateMachine.IDLE, ActorStatus.ONLINE)
+            if pending.result_future is not None:
+                _complete_future(pending.result_future, CommandSuccess(event_id))
+            return
+
+        if pending.command_type in (CommandType.INIT_SLOTS, CommandType.EXTEND):
             self.current_task_id = pending.task_id
             self._set_state(StateMachine.ACTIVE, ActorStatus.ONLINE)
             if pending.result_future is not None:
@@ -457,6 +491,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         if pending.command_type in (
             CommandType.UPDATE_SLOT_STATE,
             CommandType.UPDATE_ALL_SLOTS,
+            CommandType.SUBSLOT,
         ):
             self._apply_slot_state_changes(pending)
             self._set_state(StateMachine.ACTIVE)
@@ -494,7 +529,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
 
         self._cancel_command_timeout()
 
-        # Task-ID-recovery error codes trigger slot reinitialization.
+        # A task mismatch does not authorize replacing the controller's task.
         if error_code in TASK_ID_RECOVERY_ERROR_CODES:
             self._fail_pending(
                 CommandFailure(
@@ -502,13 +537,13 @@ class FireflyDeviceActor(pykka.ThreadingActor):
                     error_code="task_id_recovery",
                     error_description=(
                         "Device rejected the command due to task_id "
-                        "mismatch/missing; reinitializing slots."
+                        "mismatch/missing; a fresh registration is required."
                     ),
                     details={"firefly_error_code": error_code},
                 )
             )
             self._clear_session()
-            self._start_init_slots_command(timeout_ms=self._settings.ack_timeout_ms)
+            self._set_state(StateMachine.OFFLINE, ActorStatus.OFFLINE)
             return
 
         # Other errors complete the command with a firefly_error.
@@ -520,24 +555,28 @@ class FireflyDeviceActor(pykka.ThreadingActor):
                 details={"firefly_error_code": error_code},
             )
         )
-        self._set_state(StateMachine.OFFLINE, ActorStatus.OFFLINE)
+        if pending.command_type is CommandType.REGISTER_RESPONSE:
+            self._set_state(StateMachine.OFFLINE, ActorStatus.REGISTER_ERROR)
+        elif pending.command_type is CommandType.INIT_SLOTS:
+            self._set_state(StateMachine.IDLE, ActorStatus.ONLINE)
+        else:
+            self._set_state(StateMachine.ACTIVE, ActorStatus.ONLINE)
 
-    def _handle_keepalive(self, _message: dict[str, Any]) -> None:
-        self.last_keepalive_at = datetime.now(timezone.utc)
-        self._record(
-            EventType.KEEPALIVE_RECEIVED,
-            event_id=str(uuid.uuid4()),
-        )
+    def _handle_keepalive(self, message: dict[str, Any]) -> None:
+        received_at = message.get("received_at") or datetime.now(timezone.utc)
+        telemetry: KeepaliveIn = message.get("telemetry") or KeepaliveIn()
+        self.last_keepalive_at = received_at
+        self.telemetry = telemetry
+        self._event_log.record(EventRecord(
+            device_id=self._config.device_id, event_id=str(uuid.uuid4()),
+            event_type=EventType.KEEPALIVE_RECEIVED, created_at=received_at, telemetry=telemetry,
+        ))
         self._arm_watchdog()  # reset
 
-        # Per §5.3: when keepalive arrives while in offline (and not in
-        # register_error), generate fresh task-id and republish init-slots.
-        if self.fsm is StateMachine.OFFLINE and self.status is not ActorStatus.REGISTER_ERROR:
-            if self._config.init_slots:
-                self._start_init_slots_command(timeout_ms=self._settings.ack_timeout_ms)
-
     def _handle_watchdog_fired(self, _message: dict[str, Any]) -> None:
-        if self.fsm is StateMachine.OFFLINE and self.status is ActorStatus.OFFLINE:
+        if self.fsm is StateMachine.OFFLINE and self.status in (
+            ActorStatus.OFFLINE, ActorStatus.REGISTER_ERROR, ActorStatus.AWAITING_SEGMENTS
+        ):
             # Already offline — nothing to do.
             return
         self._fail_pending(
@@ -554,21 +593,19 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         event_id = message["event_id"]
         pending = self.pending_command
         if pending is None or pending.event_id != event_id:
-            # Stale timer (we already advanced to a new event_id).
             return
 
         if pending.retry_count < pending.max_retries:
-            # Retry: new event-id, republish, reschedule timer.
-            new_event_id = self._publish_with_new_event_id(pending.topic, pending.base_payload)
+            payload = {"event-id": event_id, **pending.base_payload}
+            self._publish(pending.topic, payload)
             self._record(
                 EventType.RETRY,
-                event_id=new_event_id,
+                event_id=event_id,
                 task_id=pending.task_id,
-                payload_json={"event-id": new_event_id, **pending.base_payload},
+                payload_json=payload,
             )
-            pending.event_id = new_event_id
             pending.retry_count += 1
-            self._arm_command_timeout(new_event_id, pending.timeout_ms)
+            self._arm_command_timeout(event_id, pending.timeout_ms)
             return
 
         # Retries exhausted.
@@ -596,15 +633,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         future: Future = message["result_future"]
         timeout_ms: int = message.get("timeout_ms") or self._settings.ack_timeout_ms
 
-        if self.fsm is not StateMachine.ACTIVE or self.current_task_id is None:
-            _fail_future(
-                future,
-                CommandFailure(
-                    event_id="",
-                    error_code="device_offline",
-                    error_description="Device is not active; cannot submit slot update.",
-                ),
-            )
+        if not self._ready_for_command(future, StateMachine.ACTIVE):
             return
 
         slots: list[UpdateSlotStateSlot] = message["slots"]
@@ -612,6 +641,10 @@ class FireflyDeviceActor(pykka.ThreadingActor):
             "task-id": self.current_task_id,
             "slots": [s.model_dump(by_alias=True) for s in slots],
         }
+        if message.get("alt_slots"):
+            base_payload["alt-slots"] = [s.model_dump(by_alias=True) for s in message["alt_slots"]]
+        if message.get("turn_off_rest"):
+            base_payload["turn-off-rest"] = True
         topic = update_slot_state_topic(
             self._settings.firefly_interface_version, self._config.device_name
         )
@@ -639,15 +672,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         future: Future = message["result_future"]
         timeout_ms: int = message.get("timeout_ms") or self._settings.ack_timeout_ms
 
-        if self.fsm is not StateMachine.ACTIVE or self.current_task_id is None:
-            _fail_future(
-                future,
-                CommandFailure(
-                    event_id="",
-                    error_code="device_offline",
-                    error_description="Device is not active; cannot submit update-all.",
-                ),
-            )
+        if not self._ready_for_command(future, StateMachine.ACTIVE):
             return
 
         base_payload: dict[str, Any] = {
@@ -683,7 +708,9 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         future: Future = message["result_future"]
         timeout_ms: int = message.get("timeout_ms") or self._settings.ack_timeout_ms
 
-        if not self._config.init_slots:
+        if not self._ready_for_command(future, StateMachine.IDLE):
+            return
+        if not self._config.init_slots and not self._config.alt_slots:
             _fail_future(
                 future,
                 CommandFailure(
@@ -693,38 +720,77 @@ class FireflyDeviceActor(pykka.ThreadingActor):
                 ),
             )
             return
-        if self.status is ActorStatus.REGISTER_ERROR:
-            _fail_future(
-                future,
-                CommandFailure(
-                    event_id="",
-                    error_code="register_error",
-                    error_description="Device is in register_error; reset required.",
-                ),
-            )
-            return
-
-        self._cancel_command_timeout()
         self._start_init_slots_command(timeout_ms=timeout_ms, future=future)
 
     def _handle_submit_load_slots(self, message: dict[str, Any]) -> None:
         future: Future = message["result_future"]
         timeout_ms: int = message.get("timeout_ms") or self._settings.ack_timeout_ms
 
-        if self.status is ActorStatus.REGISTER_ERROR:
-            _fail_future(
-                future,
-                CommandFailure(
-                    event_id="",
-                    error_code="register_error",
-                    error_description="Device is in register_error; reset required.",
-                ),
-            )
+        if not self._ready_for_command(future, StateMachine.IDLE):
             return
 
-        self._config = replace(self._config, init_slots=tuple(message["init_slots"]))
-        self._cancel_command_timeout()
-        self._start_init_slots_command(timeout_ms=timeout_ms, future=future)
+        layouts, commit = message["prepare_slots"]()
+        self._start_init_slots_command(timeout_ms=timeout_ms, future=future, layouts=layouts)
+        assert self.pending_command is not None
+        self.pending_command.accept_layout = self._accept_layout(layouts, commit)
+
+    def _accept_layout(self, layouts: SlotLayouts, commit: Callable[[], None]) -> Callable[[], None]:
+        def accept() -> None:
+            commit()
+            self._config = replace(self._config, init_slots=layouts.main, alt_slots=layouts.alt)
+        return accept
+
+    def _handle_task_operation(self, message: dict[str, Any]) -> None:
+        future: Future = message["result_future"]
+        if not self._ready_for_command(future, StateMachine.ACTIVE):
+            return
+        command = CommandType(message["type"])
+        accept = None
+        payload: dict[str, Any] = {}
+        if command is CommandType.EXTEND:
+            layouts, commit = message["prepare_slots"]()
+            old_main, old_alt = self._config.init_slots, self._config.alt_slots
+            if layouts.main[:len(old_main)] != old_main or layouts.alt[:len(old_alt)] != old_alt:
+                raise ConflictError("Stored layout differs from the active task.", error_code="layout_changed")
+            delta = SlotLayouts(layouts.main[len(old_main):], layouts.alt[len(old_alt):])
+            if not (delta.main or delta.alt):
+                raise ValidationFailedError("No slots to append.", error_code="empty_slots_list")
+            payload = {"task-id": self.current_task_id, **delta.explicit()}
+            topic_fn = extend_slots_topic
+            accept = self._accept_layout(layouts, commit)
+        elif command is CommandType.SUBSLOT:
+            slot = message["slot"]
+            bottom = next((s for s in self._config.init_slots if s.slot_inx == slot["bottom-slot-inx"]), None)
+            if bottom is None:
+                raise ValidationFailedError("Bottom slot not present in active task.", error_code="invalid_subslot")
+            levels = {s.ch_segm: abs(s.last_led_inx - s.first_led_inx) + 1
+                      for s in self._config.registration_segments if s.channel == bottom.channel}
+            if bottom.ch_segm + 1 not in levels or len(set(levels.values())) != 1:
+                raise ValidationFailedError("Projection requires equal-length levels and an upper segment.",
+                                            error_code="invalid_subslot")
+            for side in ("bottom", "top"):
+                start, count = slot[f"{side}-init"], slot[f"{side}-num-leds"]
+                if start and (not count or start + count - 1 > bottom.num_leds):
+                    raise ValidationFailedError(f"{side} highlight exceeds the slot.", error_code="invalid_subslot")
+            payload = {"task-id": self.current_task_id, "slot": slot}
+            if message.get("alt_slot"):
+                alt = message["alt_slot"]
+                if not any(s.slot_inx == alt.slot_inx for s in self._config.alt_slots):
+                    raise ValidationFailedError("Alternative slot not in active task.", error_code="invalid_subslot")
+                payload["alt-slot"] = alt.model_dump(by_alias=True)
+            topic_fn = update_subslot_topic
+        else:
+            topic_fn = release_slots_topic
+        topic = topic_fn(self._settings.firefly_interface_version, self._config.device_name)
+        timeout = message.get("timeout_ms") or self._settings.ack_timeout_ms
+        event_id = self._publish_with_new_event_id(topic, payload)
+        self._record(command.value + "_sent", event_id, task_id=self.current_task_id,
+                     payload_json={"event-id": event_id, **payload})
+        self.pending_command = PendingCommand(command, event_id, payload, topic, timeout,
+                                              self._settings.ack_max_retries, task_id=self.current_task_id,
+                                              result_future=future, accept_layout=accept)
+        self._arm_command_timeout(event_id, timeout)
+        self._set_state(StateMachine.WAITING_ACK)
 
     def _handle_reset(self, message: dict[str, Any]) -> None:
         """§5.3 Hard reset: fire-and-forget MQTT publish + session wipe."""
@@ -750,8 +816,26 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         )
         self._publish(topic, {})
         self._record(EventType.RESET_SENT, event_id=event_id, payload_json={})
-        self._set_state(StateMachine.OFFLINE, ActorStatus.OFFLINE)
+        status = ActorStatus.OFFLINE if self._config.registration_segments else ActorStatus.AWAITING_SEGMENTS
+        self._set_state(StateMachine.OFFLINE, status)
         _complete_future(future, CommandSuccess(event_id=event_id))
+
+    def _handle_segments_changed(self, message: dict[str, Any]) -> None:
+        config: DeviceConfig = message["config"]
+        if bool(self._config.registration_segments) == bool(config.registration_segments):
+            return
+        self._config = config
+        if config.registration_segments:
+            self._set_state(StateMachine.OFFLINE, ActorStatus.UNKNOWN)
+            self._arm_watchdog()
+        else:
+            self._fail_pending(CommandFailure(
+                event_id=self.pending_command.event_id if self.pending_command else "",
+                error_code="awaiting_segments",
+                error_description="No segments configured for this device.",
+            ))
+            self._clear_session()
+            self._set_state(StateMachine.OFFLINE, ActorStatus.AWAITING_SEGMENTS)
 
     def _handle_get_snapshot(self, _message: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -775,29 +859,50 @@ class FireflyDeviceActor(pykka.ThreadingActor):
             "mac_address": self.mac_address,
             "registered_at": self.registered_at,
             "last_keepalive_at": self.last_keepalive_at,
+            "telemetry": self.telemetry.model_dump() if self.telemetry is not None else None,
             "slot_states": dict(self.slot_states),
+            "alt_slot_states": dict(self.alt_slot_states),
+            "subslot": self.subslot,
         }
 
     # ----------------------------------------------------- helpers (commands) ----
+
+    def _ready_for_command(self, future: Future, required: StateMachine) -> bool:
+        if self.fsm is required:
+            return True
+        if self.pending_command is not None:
+            code, reason = "command_pending", "Another command is waiting for ACK."
+        elif self.status is ActorStatus.REGISTER_ERROR:
+            code, reason = "register_error", "Device registration failed."
+        elif self.status is ActorStatus.AWAITING_SEGMENTS:
+            code, reason = "awaiting_segments", "No segments configured for this device."
+        elif self.fsm is StateMachine.ACTIVE:
+            code, reason = "task_active", "Cannot start a new task while a task is active."
+        elif self.fsm is StateMachine.IDLE:
+            code, reason = "no_active_task", "Device is registered but has no active task."
+        else:
+            code, reason = "device_offline", "A successful device registration is required."
+        _fail_future(future, CommandFailure(event_id="", error_code=code, error_description=reason))
+        return False
 
     def _start_init_slots_command(
         self,
         *,
         timeout_ms: int,
         future: Future | None = None,
+        layouts: SlotLayouts | None = None,
     ) -> None:
         task_id = str(uuid.uuid4())
-        base_payload: dict[str, Any] = {
-            "task-id": task_id,
-            "num-slots": len(self._config.init_slots),
-            "slots": [s.model_dump(by_alias=True) for s in self._config.init_slots],
-        }
-        topic = init_slots_topic(
+        layouts = layouts or SlotLayouts(self._config.init_slots, self._config.alt_slots)
+        compact = layouts.compact(self._config.registration_segments)
+        base_payload = {"task-id": task_id, **(compact if compact is not None else
+                        {"num-slots": len(layouts.main), **layouts.explicit()})}
+        topic = (compact_slots_topic if compact is not None else init_slots_topic)(
             self._settings.firefly_interface_version, self._config.device_name
         )
         event_id = self._publish_with_new_event_id(topic, base_payload)
         self._record(
-            EventType.INIT_SLOTS_SENT,
+            "init_slots_compact_sent" if compact is not None else EventType.INIT_SLOTS_SENT,
             event_id=event_id,
             task_id=task_id,
             payload_json={"event-id": event_id, **base_payload},
@@ -816,16 +921,21 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         self._set_state(StateMachine.WAITING_ACK)
 
     def _apply_slot_state_changes(self, pending: PendingCommand) -> None:
-        if pending.command_type is CommandType.UPDATE_SLOT_STATE:
-            for slot in pending.base_payload.get("slots", []):
-                inx = slot.get("slot-inx")
-                if inx is None:
-                    continue
-                self.slot_states[int(inx)] = {
-                    "to_state": slot.get("to-state"),
-                    "pattern": slot.get("pattern"),
-                    "pattern_value": slot.get("pattern-value"),
-                }
+        if pending.base_payload.get("turn-off-rest") or pending.command_type in (CommandType.SUBSLOT, CommandType.UPDATE_ALL_SLOTS):
+            self.slot_states.clear()
+            self.alt_slot_states.clear()
+            self.subslot = None
+        if pending.command_type in (CommandType.UPDATE_SLOT_STATE, CommandType.SUBSLOT):
+            alternates = pending.base_payload.get("alt-slots", [])
+            if pending.command_type is CommandType.SUBSLOT:
+                self.subslot = pending.base_payload["slot"]
+                if "alt-slot" in pending.base_payload:
+                    alternates = [pending.base_payload["alt-slot"]]
+            for states, entries in ((self.slot_states, pending.base_payload.get("slots", [])),
+                                    (self.alt_slot_states, alternates)):
+                for slot in entries:
+                    states[slot["slot-inx"]] = {"to_state": slot["to-state"], "pattern": slot["pattern"],
+                                                "pattern_value": slot["pattern-value"]}
         elif pending.command_type is CommandType.UPDATE_ALL_SLOTS:
             entry = {
                 "to_state": pending.base_payload.get("to-state"),
@@ -834,6 +944,8 @@ class FireflyDeviceActor(pykka.ThreadingActor):
             }
             for s in self._config.init_slots:
                 self.slot_states[int(s.slot_inx)] = dict(entry)
+            for s in self._config.alt_slots:
+                self.alt_slot_states[s.slot_inx] = dict(entry)
 
     def _fail_pending(self, failure: CommandFailure) -> None:
         pending = self.pending_command
@@ -868,6 +980,10 @@ def _safe_tell(actor_ref: pykka.ActorRef, message: dict[str, Any]) -> None:
 # Dispatch table; declared at module scope so it isn't rebuilt on every
 # message.
 _DISPATCH: dict[str, Any] = {
+    "release_slots": FireflyDeviceActor._handle_task_operation,
+    "extend_slots": FireflyDeviceActor._handle_task_operation,
+    "update_subslot": FireflyDeviceActor._handle_task_operation,
+    "segments_changed": FireflyDeviceActor._handle_segments_changed,
     "register_request": FireflyDeviceActor._handle_register_request,
     "ack": FireflyDeviceActor._handle_ack,
     "error": FireflyDeviceActor._handle_error,

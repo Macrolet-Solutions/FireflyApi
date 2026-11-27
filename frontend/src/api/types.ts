@@ -59,7 +59,10 @@ export interface FireflySegmentInput {
   mode: "static" | "dynamic";
 }
 
+export type SlotLayout = "main" | "alt";
+
 export interface FireflySlot {
+  layout: SlotLayout;
   id: number;
   device_id: number;
   segment_id: number;
@@ -73,6 +76,7 @@ export interface FireflySlot {
 }
 
 export interface FireflySlotCreate {
+  layout: SlotLayout;
   segment_id: number;
   external_slot_id: string;
   label?: string | null;
@@ -81,6 +85,7 @@ export interface FireflySlotCreate {
 }
 
 export interface FireflySlotImportRow {
+  layout: SlotLayout;
   external_slot_id: string;
   label?: string | null;
   channel_num: number;
@@ -139,7 +144,7 @@ export interface FireflyCommandPresetInput {
   pattern_value?: number;
 }
 
-export type DeviceStatusValue = "unknown" | "online" | "offline" | "register_error";
+export type DeviceStatusValue = "unknown" | "online" | "offline" | "register_error" | "awaiting_segments";
 
 export interface DeviceStatus {
   deviceName: string;
@@ -149,6 +154,19 @@ export interface DeviceStatus {
   registeredAt: string | null;
   lastKeepaliveAt: string | null;
   currentTaskId: string | null;
+  telemetry: {
+    freeMemory: number | null;
+    battV: number | null;
+    battSoc: number | null;
+    battWh: number | null;
+    reportedTaskId: string | null;
+  } | null;
+}
+
+export interface BatteryWindow {
+  startAt: string;
+  endAt: string;
+  samples: { receivedAt: string; battV: number | null; battSoc: number | null }[];
 }
 
 export interface CommandResponse {
@@ -218,6 +236,7 @@ export const STATUS_COLORS: Record<DeviceStatusValue, string> = {
   online: "teal",
   offline: "red",
   register_error: "orange",
+  awaiting_segments: "blue",
 };
 export interface User {
   id: number;

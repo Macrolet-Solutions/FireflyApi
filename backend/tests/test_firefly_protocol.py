@@ -151,7 +151,7 @@ def test_error_payload_accepts_numeric_error_code() -> None:
 def test_keepalive_optional_fields_default_to_none() -> None:
     ka = KeepaliveIn.model_validate({})
     assert ka.free_memory is None
-    assert ka.battery is None
+    assert ka.batt_soc is None
 
 
 def test_registration_response_serializes_with_wire_aliases() -> None:

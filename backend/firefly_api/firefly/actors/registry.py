@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
+from datetime import datetime, timezone
 
 import pykka
 from pydantic import ValidationError
@@ -33,6 +34,7 @@ from firefly_api.firefly.protocol import (
     REGISTER_REQ_SUBSCRIPTION,
     InboundTopicKind,
     InitSlotsSlot,
+    KeepaliveIn,
     LedStateOut,
     RegistrationRequestIn,
     SegmentOut,
@@ -103,6 +105,11 @@ class ActorRegistry:
         """
         if device_name in self._actors:
             return "already_running"
+        config = self._load_device_config(device_name)
+        self._spawn_one(config)
+        return "started"
+
+    def _load_device_config(self, device_name: str) -> DeviceConfig:
         with self._session_factory() as db:
             led_states = db.scalars(
                 select(FireflyLedState).order_by(FireflyLedState.id)
@@ -113,9 +120,12 @@ class ActorRegistry:
             )
             if device is None:
                 raise KeyError(device_name)
-            config = self._build_device_config(db, device, registration_states)
-        self._spawn_one(config)
-        return "started"
+            return self._build_device_config(db, device, registration_states)
+
+    def refresh_segments(self, device_name: str) -> None:
+        actor = self.get_actor(device_name)
+        if actor is not None:
+            actor.ask({"type": "segments_changed", "config": self._load_device_config(device_name)})
 
     def stop_actor_for_device(self, device_name: str) -> str:
         """Stop the actor for ``device_name`` if running.
@@ -171,8 +181,9 @@ class ActorRegistry:
                     }
                 )
             elif parsed.kind is InboundTopicKind.KEEPALIVE:
-                # Keepalive payload is optional; we don't need its contents.
-                actor.tell({"type": "keepalive"})
+                received_at = datetime.now(timezone.utc)
+                telemetry = KeepaliveIn.model_validate_json(payload or b"{}")
+                actor.tell({"type": "keepalive", "telemetry": telemetry, "received_at": received_at})
         except ValidationError as exc:
             logger.warning(
                 "Malformed payload on topic %s; ignoring: %s", topic, exc
@@ -190,9 +201,15 @@ class ActorRegistry:
                 "register-req for unknown device %s; ignoring.", request.device_id
             )
             return
+        try:
+            config = self._load_device_config(request.device_id)
+        except KeyError:
+            logger.warning("register-req for removed device %s; ignoring.", request.device_id)
+            return
         actor.tell(
             {
                 "type": "register_request",
+                "config": config,
                 "request": request,
                 "request_version": version,
             }
@@ -263,7 +280,8 @@ class ActorRegistry:
         return DeviceConfig(
             device_id=device.id,
             device_name=device.name,
-            init_slots=init_slots,
+            init_slots=tuple(s for s, row in zip(init_slots, slots) if row.layout == "main"),
+            alt_slots=tuple(s for s, row in zip(init_slots, slots) if row.layout == "alt"),
             registration_segments=registration_segments,
             registration_states=registration_states,
         )

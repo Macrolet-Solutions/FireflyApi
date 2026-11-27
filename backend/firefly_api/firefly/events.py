@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol
 
 from sqlalchemy.orm import Session, sessionmaker
 
-from firefly_api.db.models import FireflyEvent
+from firefly_api.db.models import BatterySample, FireflyEvent, utc_now
+from firefly_api.firefly.protocol.payloads import KeepaliveIn
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,8 @@ class EventRecord:
     payload_json: dict[str, Any] | None = None
     error_code: str | None = None
     error_description: str | None = None
+    created_at: datetime = field(default_factory=utc_now)
+    telemetry: KeepaliveIn | None = None
 
 
 class EventLog(Protocol):
@@ -76,8 +80,15 @@ class DbEventLog:
                     payload_json=event.payload_json,
                     error_code=event.error_code,
                     error_description=event.error_description,
+                    created_at=event.created_at,
                 )
             )
+            if event.telemetry is not None:
+                session.add(BatterySample(
+                    device_id=event.device_id, received_at=event.created_at,
+                    batt_v=event.telemetry.batt_v, batt_soc=event.telemetry.batt_soc,
+                    batt_wh=event.telemetry.batt_wh,
+                ))
             session.commit()
         except Exception:  # noqa: BLE001
             logger.exception(

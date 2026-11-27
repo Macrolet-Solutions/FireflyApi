@@ -15,6 +15,10 @@ export function fmtRel(iso: string | null | undefined): string {
   return dayjs(iso).fromNow();
 }
 
+export function fmtReading(value: number | null | undefined, unit: string): string {
+  return value == null ? "—" : `${value.toLocaleString(undefined, { maximumFractionDigits: 3 })} ${unit}`;
+}
+
 export function shortHex(value: string | null | undefined, take = 12): string {
   if (!value) return "—";
   if (value.length <= take + 2) return value;

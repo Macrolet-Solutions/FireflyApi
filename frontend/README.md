@@ -9,7 +9,7 @@ backend. The UI covers every operator workflow from §10 of the spec:
   segments and slots.
 - LED state catalog and command preset editors with the spec's
   "reset required" banner after edits.
-- Manual test panel that drives the admin `slots:test` endpoint.
+- Admin manual test panel for main boxes and alternative barcodes (`slots:update`) and compartment projections (`update-subslot`); Device detail can end an active task with `release-slots`.
 - Event log backed by `/api/v1/admin/events`, polling every 5 s, with
   expandable rows for the full JSON payload.
 

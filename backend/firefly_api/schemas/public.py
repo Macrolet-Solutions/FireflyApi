@@ -17,12 +17,34 @@ class UpdateSlotIn(BaseModel):
     pattern_value: int = Field(default=0, alias="patternValue", ge=0)
 
 
-class UpdateFireflySlotsRequest(BaseModel):
+class CommandOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    slots: list[UpdateSlotIn]
     client_request_id: str | None = Field(default=None, alias="clientRequestId")
     timeout_ms: int | None = Field(default=None, alias="timeoutMs", ge=1)
+
+
+class UpdateFireflySlotsRequest(CommandOptions):
+    slots: list[UpdateSlotIn] = Field(default_factory=list)
+    alt_slots: list[UpdateSlotIn] = Field(default_factory=list, alias="altSlots")
+    turn_off_rest: bool = Field(default=False, alias="turnOffRest")
+
+
+class SubslotIn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    bottom_external_slot_id: str = Field(alias="bottomExternalSlotId", pattern=EXTERNAL_SLOT_ID_PATTERN)
+    background_rgb: str = Field(alias="backgroundRgb", pattern=r"^0x[0-9A-Fa-f]{6}$")
+    subslot_rgb: str = Field(alias="subslotRgb", pattern=r"^0x[0-9A-Fa-f]{6}$")
+    bottom_init: int = Field(alias="bottomInit", ge=0)
+    bottom_num_leds: int = Field(alias="bottomNumLeds", ge=0)
+    top_init: int = Field(alias="topInit", ge=0)
+    top_num_leds: int = Field(alias="topNumLeds", ge=0)
+
+
+class UpdateSubslotRequest(CommandOptions):
+    slot: SubslotIn
+    alt_slot: UpdateSlotIn | None = Field(default=None, alias="altSlot")
 
 
 class UpdateAllSlotsRequest(BaseModel):
@@ -47,10 +69,11 @@ class LoadSlotsSegmentIn(BaseModel):
 
     channel_num: int = Field(alias="channelNum", ge=1)
     segment_num_in_channel: int = Field(alias="segmentNumInChannel", ge=1)
-    slots: list[LoadSlotIn]
+    slots: list[LoadSlotIn] = Field(default_factory=list)
+    alt_slots: list[LoadSlotIn] = Field(default_factory=list, alias="altSlots")
 
 
-class LoadSlotsRequest(BaseModel):
+class LoadSlotsRequest(CommandOptions):
     model_config = ConfigDict(populate_by_name=True)
 
     segments: list[LoadSlotsSegmentIn] = Field(min_length=1)
@@ -66,6 +89,16 @@ class CommandResponse(BaseModel):
     client_request_id: str | None = Field(default=None, alias="clientRequestId")
 
 
+class KeepaliveSnapshot(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    free_memory: int | None = Field(alias="freeMemory")
+    batt_v: float | None = Field(alias="battV")
+    batt_soc: float | None = Field(alias="battSoc")
+    batt_wh: float | None = Field(alias="battWh")
+    reported_task_id: str | None = Field(alias="reportedTaskId")
+
+
 class DeviceStatusResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -75,4 +108,5 @@ class DeviceStatusResponse(BaseModel):
     mac_address: str | None = Field(default=None, alias="macAddress")
     registered_at: UtcDateTime | None = Field(default=None, alias="registeredAt")
     last_keepalive_at: UtcDateTime | None = Field(default=None, alias="lastKeepaliveAt")
+    telemetry: KeepaliveSnapshot | None = None
     current_task_id: str | None = Field(default=None, alias="currentTaskId")

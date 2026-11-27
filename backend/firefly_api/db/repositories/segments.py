@@ -12,6 +12,8 @@ Validation rules enforced here:
 
 from __future__ import annotations
 
+from collections import Counter
+
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -178,8 +180,11 @@ def update(
     # If the segment's LED range or channel changes, the adjacent slot layout
     # within it must still fit. We enforce this explicitly.
     new_count = abs(data.last_led_index - data.first_led_index) + 1
-    total_slot_leds = sum(slot.num_leds for slot in segment.slots)
-    if data.mode == SEGMENT_MODE_DYNAMIC and total_slot_leds > 0:
+    totals: Counter[str] = Counter()
+    for slot in segment.slots:
+        totals[slot.layout] += slot.num_leds
+    total_slot_leds = max(totals.values(), default=0)
+    if data.mode == SEGMENT_MODE_DYNAMIC and segment.mode != data.mode and totals:
         raise ConflictError(
             (
                 f"Segment {segment_id} still has configured slots. Remove them "

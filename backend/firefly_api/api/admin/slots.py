@@ -14,6 +14,7 @@ from firefly_api.schemas.slots import (
     FireflySlotOut,
     FireflySlotReplaceRequest,
     FireflySlotUpdate,
+    SlotLayout,
 )
 
 router = APIRouter(prefix="/fireflies/{device_id}/slots", tags=["admin:slots"])
@@ -22,8 +23,8 @@ DbSession = Annotated[Session, Depends(get_db)]
 
 
 @router.get("", response_model=list[FireflySlotOut])
-def list_slots(device_id: int, db: DbSession) -> list:
-    return repo.list_for_device(db, device_id)
+def list_slots(device_id: int, db: DbSession, layout: SlotLayout | None = None) -> list:
+    return repo.list_for_device(db, device_id, layout)
 
 
 @router.get("/{slot_id}", response_model=FireflySlotOut)

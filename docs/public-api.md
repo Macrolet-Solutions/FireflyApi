@@ -4,8 +4,8 @@
 
 | Item | Value |
 |---|---|
-| Document version | 0.1 |
-| Document date | 2026-06-30 |
+| Document version | 0.2 |
+| Document date | 2026-11-27 |
 | API namespace | `/api/v1/public` |
 | API status | Initial customer integration guide |
 | Product | Macrolet Firefly API Service |
@@ -125,7 +125,7 @@ Constraints:
 | Allowed characters | `A-Z`, `a-z`, `0-9`, `_`, `-` |
 | Pattern | `^[A-Za-z0-9_-]{1,64}$` |
 
-The same `externalSlotId` cannot be used twice on the same Firefly device at the same time.
+IDs are unique **per device and layout**. An ID may exist in both `main` and `alt`; use the corresponding array to address it. Each layout has independent internal indices starting at 1. Both share the physical segment's static/dynamic mode.
 
 ### LED States
 
@@ -164,7 +164,7 @@ Slot update endpoints support a `pattern` field. If omitted, the service uses `f
 Use this workflow when the physical slot layout is fixed.
 
 1. Configure MQTT broker, Firefly device, LED states, segments, and slots in the frontend.
-2. Reinitialize or reset the device as needed from the frontend so the controller receives the configured slot layout.
+2. Wait for successful registration (`online` with `currentTaskId: null`), then use **Reinitialize** in the frontend to start a task with the configured slot layout. Reset alone does not start a task.
 3. Customer system calls `slots:update` whenever it needs to change one or more slot states.
 
 The customer system does not call `load-slots` for static segments.
@@ -175,15 +175,15 @@ Use this workflow when the slot layout changes during operation, such as a picki
 
 1. Configure the Firefly device, LED states, and physical segments in the frontend.
 2. Mark the relevant segments as `dynamic` in the frontend.
-3. At the start of a tour or layout change, call `load-slots` once for the Firefly device.
+3. With the device registered and idle, call `load-slots` once to start a task for the tour.
 4. Wait for `load-slots` to return success. The service has sent the new slot layout to the controller and received an ACK.
 5. Call `slots:update` using the stable `externalSlotId` values from the loaded layout.
 
-The `load-slots` endpoint can load several dynamic segments for the same device in one request. This allows one API call per Firefly device per tour or layout change.
+The `load-slots` endpoint can load several dynamic segments for the same device in one request. It cannot replace an active task. Use `extend-slots` to append during the tour and `release-slots` to end it.
 
 ### Clearing A Dynamic Segment
 
-To remove all slots from a dynamic segment, include the segment with an empty `slots` array:
+When starting a new task from idle, include the segment with empty `slots` and no `altSlots` to load it empty. To finish an active task, use `release-slots` instead:
 
 ```json
 {
@@ -261,6 +261,9 @@ Common error codes:
 | `device_not_found` | The `deviceName` in the URL is not configured. |
 | `actor_not_running` | The device actor is not running. |
 | `device_offline` | Device is not active and cannot accept commands. |
+| `no_active_task` | The registered device is idle; start a task before updating slots (409). |
+| `task_active` | An initialization was requested while a task was active (409). |
+| `command_pending` | Another command for the same device is still waiting for ACK (409). |
 | `register_error` | Device is in registration error state. |
 | `invalid_external_slot_id` | `externalSlotId` is not configured for the device. |
 | `invalid_state_name` | `stateName` does not match a configured LED state. |
@@ -306,12 +309,17 @@ Response fields:
 | Field | Type | Meaning |
 |---|---|---|
 | `deviceName` | string | Firefly device name. |
-| `status` | string | `unknown`, `online`, `offline`, or `register_error`. |
+| `status` | string | `awaiting_segments`, `unknown`, `online`, `offline`, or `register_error`. |
 | `firmwareVersion` | string or null | Last firmware version reported by the device. |
 | `macAddress` | string or null | Last MAC address reported by the device. |
 | `registeredAt` | string or null | Last successful registration timestamp. |
 | `lastKeepaliveAt` | string or null | Last keepalive timestamp. |
+| `telemetry` | object or null | Latest keepalive in this actor session: `freeMemory` (bytes), `battSoc` (%), `battV` (V), `battWh` (consumed Wh), `reportedTaskId`. Missing measurements are null, not zero. `lastKeepaliveAt` is UTC reception time, not sensor measurement time. |
 | `currentTaskId` | string or null | Current task ID accepted by the device. |
+
+`telemetry.reportedTaskId` is the device's report; it never replaces the service's `currentTaskId`.
+
+`awaiting_segments` means the device exists but no physical segment is configured, even if it has never connected. Adding the first segment does not make the device online: registration must still be acknowledged. Removing the last segment restores `awaiting_segments`.
 
 ### POST Load Dynamic Slots
 
@@ -329,8 +337,8 @@ This endpoint:
 2. Replaces the slot layout for each requested dynamic segment.
 3. Assigns `segment_position` from the array order, starting at `1`.
 4. Sets each internal slot label to the same value as `externalSlotId`.
-5. Recalculates all device-wide internal `slot-inx` values.
-6. Sends a fresh `init-slots` command to the Firefly controller.
+5. Calculates internal `slot-inx` values separately for each layout.
+6. Initializes both controller layouts. Alternative slots omitted from a requested segment do not inherit barcodes from an earlier task.
 7. Waits for the Firefly controller ACK before returning success.
 
 Request example:
@@ -384,7 +392,8 @@ Segment object fields:
 |---|---|---|---|---|
 | `channelNum` | integer | Yes | `>= 1` | Channel number of the target segment. |
 | `segmentNumInChannel` | integer | Yes | `>= 1` | Segment number within the channel. |
-| `slots` | array | Yes | Can be empty | New slot layout for this segment. Empty array clears the segment. |
+| `slots` | array | No | Defaults to empty | Main box layout for this segment. |
+| `altSlots` | array | No | Same row shape as `slots` | Alternative barcode layout; omission means empty on the requested segment. |
 
 Slot object fields:
 
@@ -399,8 +408,8 @@ Validation rules:
 |---|---|
 | All referenced segments must exist on the device. | Otherwise request fails with `dynamic_slot_layout_invalid`. |
 | All referenced segments must be `dynamic`. | Otherwise request fails with `dynamic_slot_layout_invalid`. |
-| `externalSlotId` values must be unique across the device. | Otherwise request fails. |
-| Sum of `numLeds` for a segment must fit in the physical segment LED count. | Otherwise request fails. |
+| `externalSlotId` values must be unique within the device and layout. | Otherwise request fails. |
+| Sum of `numLeds` in each layout must independently fit in the physical segment LED count. | Otherwise request fails. |
 | The request is all-or-nothing. | If validation fails, no segment layout is changed. |
 
 ### POST Update Selected Slots
@@ -457,7 +466,9 @@ Request fields:
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
-| `slots` | array | Yes | One or more slot updates. Must not be empty. |
+| `slots` | array | No | Main box updates. Supply at least one update across the two arrays. |
+| `altSlots` | array | No | Barcode updates using the same fields as main updates. Only illuminated alternative LEDs take precedence. |
+| `turnOffRest` | boolean | No | Default `false`: keep other slots as they are. `true` turns off unlisted slots across both layouts. |
 | `clientRequestId` | string or null | No | Caller correlation ID echoed in the response. |
 | `timeoutMs` | integer or null | No | ACK timeout per attempt in milliseconds. If omitted, service default is used. |
 
@@ -469,6 +480,37 @@ Slot update fields:
 | `stateName` | string | Yes | None | Configured LED state name. |
 | `pattern` | string | No | `full` | Public pattern name. |
 | `patternValue` | integer | No | `0` | Pattern-specific numeric value. |
+
+### POST Extend An Active Layout
+
+`POST /api/v1/public/fireflies/{deviceName}/extend-slots` takes the same geometry as `load-slots`, but appends to the specified dynamic segments of the **active** task. Send only the new rows; omitted alternative rows append nothing. Existing indices and task ID stay unchanged. Wait for the matching ACK before addressing the new IDs.
+
+```json
+{"segments":[{"channelNum":2,"segmentNumInChannel":1,
+  "slots":[{"externalSlotId":"BOX-003","numLeds":20}],
+  "altSlots":[{"externalSlotId":"TAG-003","numLeds":4}]}]}
+```
+
+### POST Highlight A Compartment
+
+`POST /api/v1/public/fireflies/{deviceName}/update-subslot` addresses a **main** box on the active task, and optionally one **alt** barcode. Positions are 1-based offsets within the box; each start/count range must fit its width. Start 0 disables highlighting on that level. Choose RGB colors in `0xRRGGBB` format. This example highlights the upper-right half of a 20-LED box:
+
+```json
+{
+  "slot": {
+    "bottomExternalSlotId": "BOX-003", "backgroundRgb": "0x000020", "subslotRgb": "0x00FF00",
+    "bottomInit": 0, "bottomNumLeds": 0, "topInit": 11, "topNumLeds": 10
+  },
+  "altSlot": {"externalSlotId":"TAG-003","stateName":"PICK","pattern":"full","patternValue":0},
+  "timeoutMs": 7000, "clientRequestId": "tour-9-pick-3"
+}
+```
+
+`altSlot`, `timeoutMs` (per attempt) and `clientRequestId` are optional. The upper projection targets the physically aligned **next segment on the same channel** (`ch-segm + 1`, not `slot-inx + 1`). All segments on that channel must have equal LED counts, installed and numbered from bottom to top. On MQTT the upper count is spelled `top-num-leds`; public clients send `topNumLeds`.
+
+### POST Release The Task
+
+`POST /api/v1/public/fireflies/{deviceName}/release-slots` takes the JSON object `{}`. It turns off both maps and any projection without rebooting the controller. Only the matching ACK confirms release: the device is online/idle with `currentTaskId: null`. Updating lights to `OFF` alone does not release a task.
 
 ### POST Update All Slots
 
@@ -525,23 +567,26 @@ The service uses this behavior for:
 
 | Endpoint | MQTT command |
 |---|---|
-| `load-slots` | `init-slots` |
+| `load-slots` | `init-slots` or equivalent `init-slots-compact` |
+| `extend-slots` | `extend-slots` |
+| `update-subslot` | `update-subslot` |
+| `release-slots` | `release-slots` |
 | `slots:update` | `update-slot-state` |
 | `slots:update-all` | `update-all-slots` |
 
-If the device does not ACK in time, the service retries according to its configured retry policy. If all attempts fail, the endpoint returns an error such as `firefly_ack_timeout` and the device may be marked offline.
+If the device does not ACK in time, the service republishes the same MQTT topic and payload, including the original `event-id`, so the controller can deduplicate attempts. This applies to internal MQTT retries, not to a new HTTP request. If all attempts fail, the endpoint returns an error such as `firefly_ack_timeout` and the device may be marked offline.
 
-For `slots:update` and `slots:update-all`, callers may provide `timeoutMs`. This value is the timeout per attempt, not the total wall-clock timeout across all retries.
+Compact initialization is internal: it uses JSON arrays of **integers**, never Base64. It is eligible only when geometry and index mappings for both layouts are equivalent to explicit initialization. It reduces payload size, not command/ACK exchanges. There is no separate public compact endpoint. `slots:update-all` forwards the requested pattern/value, including `multicolor` (4).
 
-`load-slots` currently uses the service default ACK timeout.
+Command requests support optional `timeoutMs` and `clientRequestId`. The timeout applies per attempt, not across all retries. Omit it to use the service default.
 
 ## Integration Recommendations
 
 1. Treat `externalSlotId` as the customer-facing slot identifier.
 2. Do not store or depend on internal `slot-inx` values.
-3. For dynamic layouts, call `load-slots` once per device whenever the physical slot layout changes.
+3. For dynamic layouts, call `load-slots` once per registered, idle device to start the task.
 4. Wait for `load-slots` success before sending `slots:update` for the newly loaded slots.
-5. Keep `externalSlotId` values unique for a device.
+5. Keep `externalSlotId` values unique per device and layout.
 6. Use `clientRequestId` on `slots:update` and `slots:update-all` when it helps correlate customer logs with Firefly API logs.
 7. Handle `422` responses as integration or configuration errors that usually require correcting request data or frontend configuration.
 8. Handle `503` and `504` responses as runtime/device availability problems and retry only according to the customer's operational policy.
@@ -566,13 +611,17 @@ Content-Type: application/json
       "slots": [
         { "externalSlotId": "TOUR-9001-BOX-A", "numLeds": 20 },
         { "externalSlotId": "TOUR-9001-BOX-B", "numLeds": 14 }
+      ],
+      "altSlots": [
+        { "externalSlotId": "TAG-A", "numLeds": 17 },
+        { "externalSlotId": "TAG-B", "numLeds": 17 }
       ]
     }
   ]
 }
 ```
 
-Step 2: Light the box that needs attention.
+Step 2: Light the box and its nearest barcode together. The upstream system, not Firefly, chooses which barcode is nearest.
 
 ```http
 POST /api/v1/public/fireflies/FF-CART-01/slots:update HTTP/1.1
@@ -588,45 +637,33 @@ Content-Type: application/json
       "patternValue": 0
     }
   ],
+  "altSlots": [{"externalSlotId":"TAG-B","stateName":"PICK","pattern":"slot_ends","patternValue":1}],
+  "turnOffRest": true,
   "clientRequestId": "tour-9001-step-12"
 }
 ```
 
-Step 3: Clear all slots at the end of the tour.
+Step 3: As orders arrive, append new boxes with `extend-slots`. Use `update-subslot` for a compartment pick (see examples above). Finish the tour by releasing the task:
 
 ```http
-POST /api/v1/public/fireflies/FF-CART-01/slots:update-all HTTP/1.1
+POST /api/v1/public/fireflies/FF-CART-01/release-slots HTTP/1.1
 Host: firefly-api.local:8000
 Content-Type: application/json
 
-{
-  "stateName": "OFF",
-  "pattern": "full",
-  "patternValue": 0,
-  "clientRequestId": "tour-9001-clear"
-}
+{}
 ```
 
-Optionally, clear the dynamic layout if those external slot IDs should no longer be valid:
+Lifecycle summary (arrows are acknowledged commands):
 
-```http
-POST /api/v1/public/fireflies/FF-CART-01/load-slots HTTP/1.1
-Host: firefly-api.local:8000
-Content-Type: application/json
-
-{
-  "segments": [
-    {
-      "channelNum": 2,
-      "segmentNumInChannel": 1,
-      "slots": []
-    }
-  ]
-}
+```text
+registered, idle --load-slots--> active --release-slots--> online, idle
+                                   |
+                                   +-- extend / update / subslot --> same task
 ```
 
 ## Change History
 
 | Document version | Date | Notes |
 |---|---|---|
+| 0.2 | 2026-11-27 | Dual layouts, append/release, compartment picking and keepalive status. |
 | 0.1 | 2026-06-30 | Initial public API integration guide. |

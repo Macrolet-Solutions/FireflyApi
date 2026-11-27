@@ -10,17 +10,21 @@ Notes:
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from firefly_api.schemas.common import UtcDateTime
 
 EXTERNAL_SLOT_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+SlotLayout = Literal["main", "alt"]
 
 
 class FireflySlotCreate(BaseModel):
     model_config = ConfigDict(populate_by_name=True, from_attributes=True)
 
     segment_id: int
+    layout: SlotLayout = "main"
     external_slot_id: str = Field(pattern=EXTERNAL_SLOT_ID_PATTERN)
     label: str | None = Field(default=None, max_length=255)
     segment_position: int = Field(ge=1)
@@ -40,6 +44,7 @@ class FireflySlotUpdate(BaseModel):
 class FireflySlotImportRow(BaseModel):
     model_config = ConfigDict(populate_by_name=True, from_attributes=True)
 
+    layout: SlotLayout = "main"
     external_slot_id: str = Field(pattern=EXTERNAL_SLOT_ID_PATTERN)
     label: str | None = Field(default=None, max_length=255)
     channel_num: int = Field(ge=1)
@@ -61,6 +66,7 @@ class FireflySlotOut(BaseModel):
     device_id: int
     segment_id: int
     slot_index: int
+    layout: SlotLayout
     external_slot_id: str
     label: str | None
     segment_position: int

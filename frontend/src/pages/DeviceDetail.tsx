@@ -17,8 +17,10 @@ import {
 import { notifications } from "@mantine/notifications";
 import {
   IconArrowBack,
+  IconBattery,
   IconCheck,
   IconCopy,
+  IconEye,
   IconLayoutGrid,
   IconPlayerPlay,
   IconPlayerStop,
@@ -27,6 +29,8 @@ import {
   IconSettings,
 } from "@tabler/icons-react";
 import { useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { slotControl } from "@/api/slotControl";
 import { useNavigate, useParams } from "react-router-dom";
 import { isApiError } from "@/api/client";
 import {
@@ -41,8 +45,10 @@ import type { ActorLifecycleResponse } from "@/api/types";
 import { ErrorAlert } from "@/components/ErrorAlert";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusDot } from "@/components/StatusDot";
-import { fmtAbs, fmtRel } from "@/lib/format";
+import { fmtAbs, fmtReading, fmtRel } from "@/lib/format";
+import { BatteryHistory } from "@/pages/device/BatteryHistory";
 import { SegmentsTab } from "@/pages/device/SegmentsTab";
+import { PreviewTab } from "@/pages/device/PreviewTab";
 import { SlotsTab } from "@/pages/device/SlotsTab";
 import { AdminOnly } from "@/auth/AuthContext";
 
@@ -70,6 +76,11 @@ export function DeviceDetail() {
   const stopActor = useStopActor();
   const reinit = useReinitialize();
   const resetDev = useResetDevice();
+  const qc = useQueryClient();
+  const release = useMutation({
+    mutationFn: slotControl.release,
+    onSettled: (_data, _error, name) => qc.invalidateQueries({ queryKey: ["device-status", name] }),
+  });
 
   const [resetOpen, setResetOpen] = useState(false);
 
@@ -94,7 +105,7 @@ export function DeviceDetail() {
         color: "yellow",
         title: "Reset published",
         message:
-          "The device will reboot and re-register. Status will return to online once init-slots is ACK'd.",
+          "The device will reboot and return online without an active task once registration is acknowledged.",
       });
     } catch (e) {
       notifications.show({
@@ -139,7 +150,7 @@ export function DeviceDetail() {
           </Stack>
 
           <AdminOnly><Group>
-            <Tooltip label="Push a fresh init-slots to apply slot changes.">
+            <Tooltip label="Start a task with the configured slots on a registered, idle device.">
               <Button
                 variant="default"
                 leftSection={<IconRefresh size={16} />}
@@ -149,6 +160,13 @@ export function DeviceDetail() {
                 Reinitialize
               </Button>
             </Tooltip>
+            <Button variant="light" color="orange" loading={release.isPending}
+              disabled={status?.status !== "online" || !status.currentTaskId}
+              onClick={() => {
+                if (confirm("Turn off both layouts and the compartment projection, and end this task without resetting the device?")) {
+                  void doAction(release.mutateAsync(device.name), "Task released");
+                }
+              }}>Release slots</Button>
             <Tooltip label="Hard restart the device (required to apply segment or LED-state changes).">
               <Button
                 color="yellow"
@@ -200,11 +218,11 @@ export function DeviceDetail() {
           </Stack>
           <Stack gap={2} miw={260}>
             <MetaRow
-              label="Last keepalive"
+              label="Last keepalive received"
               value={fmtRel(status?.lastKeepaliveAt)}
             />
             <MetaRow
-              label="Current task ID"
+              label="Service task ID"
               value={
                 status?.currentTaskId ? (
                   <CopyButton value={status.currentTaskId}>
@@ -242,6 +260,12 @@ export function DeviceDetail() {
               }
             />
           </Stack>
+          <Stack gap={2} miw={260}>
+            <MetaRow label="Battery charge" value={fmtReading(status?.telemetry?.battSoc, "%")} />
+            <MetaRow label="Battery voltage" value={fmtReading(status?.telemetry?.battV, "V")} />
+            <MetaRow label="Free memory" value={fmtReading(status?.telemetry?.freeMemory, "B")} />
+            <MetaRow label="Device-reported task ID" value={status?.telemetry?.reportedTaskId ?? "—"} />
+          </Stack>
         </Group>
       </Card>
 
@@ -253,12 +277,20 @@ export function DeviceDetail() {
           <Tabs.Tab value="slots" leftSection={<IconSettings size={16} />}>
             Slots
           </Tabs.Tab>
+          <Tabs.Tab value="preview" leftSection={<IconEye size={16} aria-hidden="true" />}>Preview</Tabs.Tab>
+          <Tabs.Tab value="battery" leftSection={<IconBattery size={16} aria-hidden="true" />}>Battery history</Tabs.Tab>
         </Tabs.List>
         <Tabs.Panel value="segments" pt="lg">
           <SegmentsTab deviceId={device.id} />
         </Tabs.Panel>
         <Tabs.Panel value="slots" pt="lg">
           <SlotsTab deviceId={device.id} />
+        </Tabs.Panel>
+        <Tabs.Panel value="preview" pt="lg">
+          <PreviewTab key={device.id} deviceId={device.id} name={device.name} />
+        </Tabs.Panel>
+        <Tabs.Panel value="battery" pt="lg">
+          <BatteryHistory key={device.id} deviceId={device.id} />
         </Tabs.Panel>
       </Tabs>
 

@@ -30,12 +30,11 @@ Required Firefly behavior:
 - Device registration is initiated by the Firefly device over MQTT.
 - The server accepts or rejects registration based on configured device name and `firefly_interface_version`.
 - Registration response includes static LED strip segment definitions and named LED states.
-- After registration, the server initializes slots with a generated `task-id`.
-- On service startup, each device actor must initialize slots by publishing `init-slots` with a newly generated `task-id`, unless the device has no slots configured (see §5.3).
+- Registration and task initialization are distinct. The actor waits for registration on startup. A registration ACK makes the device online and idle, regardless of configured slots. Only an explicit initialization starts a task.
 - Slot updates are serialized per device through `event-id` correlation and ACK/error handling.
 - If a command does not receive an ACK within the timeout, the actor retries the command up to `ackMaxRetries` times (default 3) before treating the device as offline for that command path. The initial publish does not count as a retry, so the default policy is 1 initial publish + 3 retries = 4 total publishes per command.
-- Device errors such as missing or mismatched task ID cause reinitialization of slots.
-- Keepalive messages update device liveness. If no keepalive has been received for `keepaliveDisconnectAfterSeconds` (default 300 s), the device is automatically treated as offline. Only inbound keepalives reset this timer; ACKs, errors, and outbound publishes do not count as liveness signals.
+- A missing or mismatched task ID must not trigger automatic task creation.
+- Successful registration starts the keepalive window. Subsequent keepalives refresh it; if none arrives within `keepaliveDisconnectAfterSeconds` (default 300 s), the device is treated as offline.
 - Slot configuration and segment configuration are persisted in the database.
 - Runtime device state is actor-owned: current task ID, pending command, last known slot states, and connection state.
 
@@ -65,10 +64,32 @@ Firefly MQTT payload concepts:
 - Registration response: error flag, error description, event ID, device type, LED segments, named LED states.
 - ACK: event ID.
 - Error: event ID, error code, error description.
-- Keepalive: free memory and battery fields.
+- Keepalive: `free-mem` (bytes), `batt-v` (V), `batt-soc` (%), `batt-wh` (consumed Wh), `curr-task-id`. The last received snapshot is shown independently of the service's task state.
 - Init slots: event ID, task ID, number of slots, slot definitions.
 - Update slot state: event ID, task ID, list of slot state changes.
 - Reset: empty payload. No `event-id` is required because no ACK is returned.
+
+### Slot-control extensions
+
+- A physical segment has **one** mode, static or dynamic, shared by `slots` and `alt-slots`. Both layouts use external IDs in the web UI and public API; MQTT indices are internal and scoped to their layout. Initialization replaces **both** layouts on the controller. An omitted alternative layout does not inherit barcodes from an earlier task.
+- In a picking cart, primary slots represent the variable-width order boxes and alternative slots represent the smaller positions of fixed barcode labels. The upstream system chooses which barcode is nearest the box; FireflyApi does not calculate that association. A single update can light the box and highlight the selected barcode over it. Only illuminated alternative LEDs take precedence. Public `turnOffRest` maps to MQTT `turn-off-rest` (default false) across both layouts.
+- Public `extend-slots` appends boxes as orders are assigned to a cart, without resending the full layout, renumbering existing slots or starting a new task. Public `release-slots` and the corresponding manual web action turn off both layouts and any projection, and release the task without resetting the device. Only the matching ACK confirms the transition to online/idle.
+- Public `update-subslot` and a manual web test action highlight a box compartment. Address the box by its external slot ID (and, if requested, a barcode by its alternative external ID). The projection is onto the physically aligned segment `ch-segm + 1` of the same channel, **not** `slot-inx + 1`. All segments of that channel must have equal LED counts; installation must ensure alignment and bottom-to-top numbering.
+- Keep `load-slots` as the only public load operation. Internally `init-slots-compact` is an optimization only if the resulting two layouts and their index mappings are equivalent to explicit initialization. It reduces payload size, not the number of command/ACK exchanges.
+- Preserve the existing pattern support in FireflyApi, including `multicolor = 4` and forwarding the requested pattern/value in `update-all-slots`. These differ from the MQTT v1.1 document and should be checked against firmware, not silently restricted by the API.
+
+**User-manual example: a four-compartment box, 20 LEDs wide.** The diagram assumes increasing positions run from left to right. `#` is the highlight color (`subslot-rgb`); `.` is the background (`background-rgb`). Positions start at 1; an initial position of 0 disables the highlight on that level only.
+
+```text
+                         Lower-left pick          Upper-right pick
+Upper (aligned segment)  [..........|..........]  [..........|##########]
+Lower (box slot)         [##########|..........]  [..........|..........]
+LED positions             1       10 11      20    1       10 11      20
+Bottom (start, count)          (1, 10)                    (0, 0)
+Top    (start, count)          (0, 0)                    (11, 10)
+```
+
+The firmware wire spelling is `top-num-leds` (`topNumLeds` in the public API). Compact initialization uses JSON arrays of integer lengths, **not Base64**; these two details supersede the inconsistent examples in the v1.1 Word specification.
 
 ## 3. Product Scope
 
@@ -80,7 +101,7 @@ Firefly MQTT payload concepts:
 - Configure logical slots mapped to device LED segments.
 - Configure reusable LED states and optional command presets that map friendly names to LED states and firmware-supported slot patterns.
 - Detect device registration, online/offline state, keepalive, firmware version, MAC address, last registration time, and last keepalive time.
-- Initialize devices after registration or service startup.
+- Allow explicit task initialization on a registered, idle device.
 - Expose admin APIs used by the React frontend.
 - Expose public integration APIs used by external systems.
 - Provide a frontend for device management, slot/segment editing, live device status, and manual slot testing.
@@ -166,30 +187,32 @@ Each actor should keep these runtime fields:
 The Python actor should implement this state machine:
 
 - `waiting_ack`: actor has sent one MQTT command that requires ACK and is waiting for ACK, error, or timeout.
+- `idle`: device is registered with no active task.
 - `active`: actor has initialized slots and can accept commands.
-- `offline`: actor cannot execute commands until registration or keepalive allows reinitialization.
+- `offline`: actor cannot execute commands until registration succeeds.
 
 The actor should not use separate top-level states such as `registering`, `initializing_slots`, or `updating_slots` only to represent ACK waiting. Instead, ACK waiting should be represented by `waiting_ack` plus the structured `pending_command.command_type` field. Supported pending command types are `register_response`, `init_slots`, `update_slot_state`, and `update_all_slots`.
 
 The actor tracks two related but distinct values:
 
-- The **state machine state** (`waiting_ack | active | offline`) describes what the actor is currently doing in its command flow. It controls which incoming messages are valid and which transitions are legal.
-- The **status** (`unknown | online | offline | register_error`) is the observable lifecycle value exposed through the public and admin APIs.
+- The **state machine state** (`waiting_ack | idle | active | offline`) controls command admission and transitions.
+- The **status** (`awaiting_segments | unknown | online | offline | register_error`) is the observable lifecycle value exposed through the API and UI.
 
 Status transitions:
 
+- `awaiting_segments`: from device creation, and whenever no physical segments are configured. This configuration state takes precedence over liveness or registration errors. On adding the first segment, a successful registration is still required for `online`.
 - `unknown`: initial value for a freshly started actor that has not yet had a successful exchange with the device.
-- `online`: set when `init-slots` is ACK'd.
+- `online`: set when registration is ACK'd, including while idle.
 - `offline`: set when the keepalive watchdog fires, or when ACK retries are exhausted for any command. State machine state is also `offline`.
 - `register_error`: set per the registration rules below. Cleared only by a subsequent valid registration request.
 
-When a keepalive arrives while the state machine is `offline` and `status != register_error`, the actor generates a fresh `task-id`, publishes `init-slots`, and transitions to `waiting_ack` with `pending_command.command_type = init_slots`. Status moves to `online` only when that new `init-slots` is ACK'd.
+Keepalives report presence. They do not start a task or substitute for registration.
 
 Both the word `offline` in the state machine and the value `offline` in the status enum refer to the same condition: the actor cannot currently execute commands. The state machine value drives behavior; the status value is what the API exposes.
 
-The pending command should determine what happens after ACK, error, or timeout. For example, ACK for `register_response` should trigger publishing `init-slots`; ACK for `init_slots` should transition the actor to `active`; ACK for `update_slot_state` or `update_all_slots` should update runtime slot state and transition back to `active`.
+The pending command determines what happens after ACK, error, or timeout (see §5.4).
 
-When a device actor starts, it must load the configured slots. If at least one slot is configured, the actor generates a new `task-id`, publishes `init-slots`, and transitions to `waiting_ack` with `pending_command.command_type = init_slots`. If no slots are configured, the actor does not publish `init-slots`; it remains with state machine `offline` and `status = offline` until slots are added and `:reinitialize` is invoked, or a fresh registration arrives that finds slots configured. The same rule applies after the ACK for a `register_response`: if no slots are configured, the actor skips the `init-slots` step and stays `offline`. The `current_task_id` is actor-owned memory for the current physical device session and must not be persisted as active device state. Historical task IDs may be inspected through `firefly_events` payloads for diagnostics.
+Starting the actor never publishes `init-slots`. From `idle`, public `load-slots` or admin `:reinitialize` may start a task. Initialization during a pending command or active task is rejected before changing the layout. `current_task_id` remains null until the initialization ACK and is not persisted as active device state.
 
 Registration requests from the device are preemptive and must be accepted from every actor state, including `register_error`. When a registration request is received, the actor must assume the physical Firefly controller has reset or restarted. It must discard any pending ACK correlation, complete any waiting caller with a retryable device re-registration failure, clear session-specific runtime state such as `current_task_id`, and update registration metadata.
 
@@ -201,7 +224,7 @@ The actor then validates the registration:
 
 `status = register_error` is cleared the next time a valid registration request is processed (i.e. one that does not hit either rejection branch above). Keepalives and command timeouts do not clear `register_error`.
 
-Resetting a device session should be modeled as an action, not a top-level actor state. When the actor needs to reset its session, it should clear `current_task_id`, pending ACK correlation, and session-specific metadata, then either publish the next recovery command and enter `waiting_ack` or mark the device `offline` until registration or keepalive allows reinitialization.
+Resetting a device session clears `current_task_id`, pending ACK correlation and session-specific state. A new task is never created as a side effect of recovery.
 
 **Hard reset.** An operator-initiated hard reset (admin `:reset`, §9.6) is preemptive from every actor state. The actor must: cancel any pending command and complete its waiting HTTP caller with `503 device_resetting`; clear `current_task_id`, `pending_command`, and `slot_states`; publish the `reset` MQTT message (no `event-id`, no payload); set `status = offline` and state machine to `offline`. The actor stays alive. The watchdog timer is left armed — it may fire during the device's reboot, but firing while already `offline` is a no-op. Recovery happens when the device finishes its physical reboot and sends a fresh registration request, at which point the normal registration flow resumes.
 
@@ -211,12 +234,12 @@ Only one MQTT command that requires ACK is in flight per device actor at any tim
 
 Every MQTT command requiring confirmation must include a generated UUID `event-id`. The actor starts a timeout when publishing. The timeout should default to 7000 ms and be configurable. When a request body specifies `timeoutMs`, that value applies **per attempt**, not as a total wallclock budget; with the default `ackMaxRetries` of 3 the maximum elapsed time for a fully-retried command is approximately `timeoutMs × 4`.
 
-Commands that time out should be retried up to `ackMaxRetries` times (default 3) before the device is marked offline. The initial publish is not counted as a retry: with the default the actor performs 1 initial publish plus up to 3 retries, for 4 total publishes per command. Each retry must use a new `event-id`, publish the MQTT command again, and start a new ACK timeout. The original HTTP request should remain pending while retries are attempted because public command endpoints use synchronous ACK-waiting semantics.
+Commands that time out are retried up to `ackMaxRetries` times (default 3), in addition to the initial publish. Each retry republishes the original topic and payload with the same `event-id`, and starts a new ACK timeout. The original HTTP request remains pending; a delayed ACK from any attempt can complete it.
 
 When an ACK arrives:
 
 - If `event-id` matches the pending command, cancel the timeout and apply the pending command's ACK behavior.
-- If the pending command is `register_response`, publish `init-slots` with a new `event-id` and remain in `waiting_ack` for the new `init_slots` pending command.
+- If the pending command is `register_response`, transition to `idle` / `online`, without publishing a command.
 - If the pending command is `init_slots`, store the accepted `task-id` and transition to `active`.
 - If the pending command is `update_slot_state` or `update_all_slots`, update the actor's in-memory slot state and transition to `active`.
 - If `event-id` does not match, log a warning and keep waiting.
@@ -224,23 +247,23 @@ When an ACK arrives:
 When an error arrives:
 
 - If `event-id` matches, cancel the timeout and complete the command with a failure.
-- If the error code is `NO_TASK_ID_WHEN_UPDATING_CELLS` or `TASK_ID_MISMATCH_UPDATING_CELLS`, reinitialize slots.
-- Otherwise mark the device offline according to the pending command type and recovery behavior.
+- If the task is missing or mismatched, require fresh registration rather than replacing an unknown task.
+- A registration rejection leaves the device in `register_error`. A rejected initialization leaves it idle; a rejected update leaves the original task active.
 
 When a timeout expires:
 
-- If retry attempts remain, republish the command with a new `event-id` and continue waiting.
+- If retry attempts remain, republish the original command unchanged and continue waiting.
 - If the retry limit has been reached, complete the command with a timeout error.
 - Mark the device offline after the retry limit is reached.
-- Keep the actor alive so it can recover on registration or keepalive.
+- Keep the actor alive so it can recover on registration.
 
-Device liveness is monitored by a per-actor keepalive watchdog, independent of command timeouts. Only inbound keepalive messages refresh liveness; ACKs, errors, and registrations are processed normally but do not reset the watchdog clock.
+Device liveness is monitored by a per-actor watchdog, independent of command timeouts. Successful registration starts a new presence window; inbound keepalives refresh it.
 
 Each actor owns a single watchdog timer with `keepaliveDisconnectAfterSeconds` duration (default 300):
 
 - On actor start the watchdog is armed for the first time.
 - On every inbound keepalive, the actor cancels the current timer and reschedules a new one for `keepaliveDisconnectAfterSeconds` from now.
-- If the timer fires, the callback enqueues a `watchdog_fired` message to the actor's mailbox. When the actor processes that message it transitions its in-memory `status` to `offline` and completes any waiting HTTP caller with a `503 device_offline` error. The actor stays alive and can recover when the next registration or keepalive arrives.
+- If the timer fires, the actor marks the session offline and fails any pending operation with `device_offline`. This does not clear a registration rejection. Recovery requires registration.
 
 Pykka has no first-class scheduled-message primitive, but the actor can use a `threading.Timer` whose callback issues `self.actor_ref.tell({"type": "watchdog_fired"})` and store the timer reference so the next keepalive can cancel it before rescheduling. The timer runs on a daemon thread; the resulting message is processed serially through the mailbox, so no additional locking is needed in the actor.
 
@@ -426,7 +449,7 @@ Version 1 permits exactly one row in this table. The admin `POST /api/v1/admin/m
 - `created_at`
 - `updated_at`
 
-This table holds only durable configuration. Runtime device state (status, MAC address, firmware version, last registration/keepalive times, last error) is owned by the in-memory actor and is not persisted, because every actor boot re-runs the registration/init-slots sequence and any persisted snapshot would be stale.
+This table holds only durable configuration. Runtime device state is owned by the in-memory actor, which waits for fresh registration after startup rather than trusting a persisted snapshot.
 
 There is no `enabled` flag. Every configured device has an actor started at process boot (assuming MQTT is connected). To remove a device from operation, delete its row; cascading rules in §7.8 remove dependent segments, slots, and events.
 
@@ -519,6 +542,8 @@ Indexes:
 - `(event_id)` for command-outcome correlation.
 
 Retention is enforced by a daily background task (single-process scheduled job, for example APScheduler) that runs at a fixed UTC time (suggested 03:00 UTC) and deletes rows where `created_at < now - events.retentionDays` (see §13). The job runs in the same process as FastAPI; no external cron is required.
+
+The same purge and cutoff apply to `firefly_battery_samples.received_at` (30 days by default). Each accepted keepalive contributes one timestamped row per device, including null readings. The device detail reads `GET /api/v1/admin/fireflies/{deviceId}/battery-history`: `hours` selects a 1–24 hour window (default 24), optionally ending at the timezone-aware `endAt`. Samples are chronological, start inclusive and end exclusive. Only charge and voltage are plotted; consumed Wh is stored for future use.
 
 ### 7.8 Foreign Key Behavior
 
@@ -776,7 +801,7 @@ POST /api/v1/admin/fireflies/{deviceId}:start-actor
 
 Request body: empty.
 
-Starts the actor for the device if it is not already running. The actor runs the boot sequence in §5.3 (load slots, generate `task-id`, publish `init-slots`, enter `waiting_ack`). If the device has no slots configured, the actor still starts but skips the `init-slots` publish (see §5.3). Idempotent.
+Starts the actor for the device if it is not already running. It waits for registration and does not create a task. Idempotent.
 
 Returns 409 `broker_not_connected` if there is no active MQTT broker connection.
 
@@ -789,7 +814,7 @@ Response:
 }
 ```
 
-`actorStatus` is one of `started` or `already_running`. This endpoint does not wait for `init-slots` ACK; the boot sequence runs asynchronously in the actor. Use `:reinitialize` to wait for ACK.
+`actorStatus` is one of `started` or `already_running`. Starting an actor does not mean the physical device is online.
 
 ### 9.3 Stop Device Actor
 
@@ -828,7 +853,7 @@ Request:
 
 `timeoutMs` is optional and overrides `ackTimeoutMs` for this single command (per-attempt; see §5.4). Use after changing slot configuration so the device picks up the new slot layout. Segment configuration and the LED state catalog are sent only in the registration response; to apply changes to those, the device must re-register, which is done by triggering `:reset` (§9.6) — `:reinitialize` will not push them.
 
-Instructs the actor to generate a new `task-id` and publish `init-slots`. Uses synchronous ACK-waiting semantics: the HTTP request remains open until ACK, error, or timeout.
+From registered idle only, instructs the actor to generate a new `task-id` and publish `init-slots`. Uses synchronous ACK-waiting semantics: the HTTP request remains open until ACK, error, or timeout.
 
 Response:
 
@@ -900,7 +925,7 @@ Errors:
 - `409 actor_not_running` if no actor exists for the device.
 - `503 broker_unavailable` if there is no usable MQTT broker connection.
 
-Because the device is about to reboot, callers should expect `GET /status` to report `offline` continuously until the device finishes booting, re-registers, and the subsequent `init-slots` is ACK'd, at which point status transitions to `online` (see the status rules in §5.3).
+After reboot, the registration ACK restores `online` with `currentTaskId: null`.
 
 
 ## 10. Frontend Requirements
@@ -935,7 +960,7 @@ On startup:
 6. If no active MQTT broker exists, start the backend and frontend in a not-configured MQTT state so the broker can be created through the UI.
 7. Load configured Firefly devices from the database.
 8. Start one actor per device after MQTT is connected.
-9. Each actor loads its slots, generates a new `task-id`, publishes `init-slots`, and waits for ACK (or skips the publish if no slots are configured; see §5.3). The actor must do this on every startup because `current_task_id` is not persisted as active state across service processes.
+9. Each actor waits for registration without starting a task.
 10. Serve FastAPI routes and the React static frontend.
 
 Broker configuration is treated as fixed at process start. Creating or changing the broker row in `mqtt_brokers` does not take effect in a running backend; an administrator must restart the backend for the new broker configuration to be loaded and for actors to start. This is deliberate — it keeps the broker connection state simple in Version 1.
@@ -1022,7 +1047,7 @@ Backend tests:
 - Unit tests for Pydantic payload serialization aliases.
 - Unit tests for segment direction and 1-based LED index handling when deriving Firefly slot order.
 - Unit tests for state, pattern, pattern value, and preset translation to Firefly MQTT payloads.
-- Actor tests for registration, startup init slots, slot update ACK, slot update error, timeout, registration preemption while waiting for ACK, and task ID mismatch recovery.
+- Actor tests for registration, explicit initialization, slot update ACK, slot update error, timeout, registration preemption while waiting for ACK, and task ID mismatch recovery.
 - Repository tests against SQLite.
 - FastAPI route tests for public and admin APIs.
 
@@ -1071,7 +1096,7 @@ Goal: the runtime works end-to-end against a simulated Firefly device. No HTTP c
 - Implement the keepalive watchdog using `threading.Timer` and the `watchdog_fired` mailbox message (§5.4).
 - Implement registration preemption (§5.3) and the "Hard reset" action (§5.3, no ACK, no correlation).
 - Write every MQTT publish and every received message to `firefly_events` per the multi-row schema in §7.7. Implement the daily retention background job (§7.7).
-- Actor unit tests covering: registration, startup `init-slots`, slot-update ACK / error / timeout / retry, registration preemption while waiting for ACK, `NO_TASK_ID_WHEN_UPDATING_CELLS` / `TASK_ID_MISMATCH_UPDATING_CELLS` recovery, watchdog firing, keepalive-in-offline triggering fresh `init-slots`, hard reset clearing session state.
+- Actor unit tests covering: idle after registration, explicit initialization, stable retry identity, slot-update ACK / error / timeout, registration preemption, watchdog firing, no implicit task creation on keepalive or task mismatch, and hard reset clearing session state.
 
 End state: a test can simulate a Firefly device over MQTT and observe the actor running the full lifecycle correctly. No public/admin HTTP surface for commands yet.
 

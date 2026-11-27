@@ -516,6 +516,7 @@ function SegmentDialog({ opened, editing, onClose, onSubmit }: DialogProps) {
           />
           <Select
             label="Mode"
+            description="One mode per physical segment, shared by main and alternative slots."
             data={[
               { value: "static", label: "Static" },
               { value: "dynamic", label: "Dynamic" },

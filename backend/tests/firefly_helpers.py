@@ -16,14 +16,23 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import Future
 from typing import Any
 
+import pykka
+
+from firefly_api.firefly.actors import CommandSuccess
 from firefly_api.firefly.mqtt import InboundHandler
-from firefly_api.firefly.protocol import ack_topic
+from firefly_api.firefly.protocol import RegistrationRequestIn, ack_topic
+from firefly_api.firefly.protocol.topics import register_request_topic
 
 
 _ACK_BEARING_SUFFIXES = (
     "/init-slots",
+    "/init-slots-compact",
+    "/extend-slots",
+    "/release-slots",
+    "/update-subslot",
     "/update-slot-state",
     "/update-all-slots",
     "/register-resp",
@@ -89,6 +98,11 @@ class FakeMqttClient(FakePublisher):
         return self.connected
 
     # Helpers ---------------------------------------------------------------
+
+    def register_device(self, version: str, device_name: str) -> None:
+        request = registration_request(device_name)
+        payload = request.model_dump_json(by_alias=True).encode()
+        self.inject(register_request_topic(version), payload)
 
     def inject(self, topic: str, payload: bytes) -> None:
         assert self._handler is not None, (
@@ -165,3 +179,36 @@ def _device_name_from_outbound_topic(topic: str) -> str | None:
     if len(parts) >= 4 and parts[0] == "ff":
         return parts[2]
     return None
+
+
+def registration_request(device_name: str) -> RegistrationRequestIn:
+    return RegistrationRequestIn(
+        firmware_version="1.0", device_id=device_name, device_mac="AABBCCDDEEFF"
+    )
+
+
+def register_actor(ref: pykka.ActorRef, publisher: FakePublisher, version: str, name: str) -> None:
+    ref.ask({
+        "type": "register_request", "request_version": version,
+        "request": registration_request(name),
+    }, timeout=2)
+    event_id = publisher.last_payload("/register-resp")["event-id"]
+    ref.ask({"type": "ack", "event_id": event_id}, timeout=2)
+
+
+def submit_command(ref: pykka.ActorRef, command: str, **fields: Any) -> Future:
+    future: Future = Future()
+    ref.ask({"type": command, "result_future": future, **fields}, timeout=2)
+    return future
+
+
+def activate_actor(
+    ref: pykka.ActorRef, publisher: FakePublisher, version: str, name: str,
+) -> CommandSuccess:
+    register_actor(ref, publisher, version, name)
+    future = submit_command(ref, "submit_reinitialize", timeout_ms=5000)
+    event_id = publisher.last_payload("/init-slots")["event-id"]
+    ref.ask({"type": "ack", "event_id": event_id}, timeout=2)
+    result = future.result(timeout=2)
+    assert isinstance(result, CommandSuccess)
+    return result

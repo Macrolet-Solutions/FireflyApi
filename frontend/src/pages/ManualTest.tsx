@@ -4,6 +4,7 @@ import {
   Box,
   Button,
   Card,
+  Checkbox,
   Group,
   MultiSelect,
   NumberInput,
@@ -21,13 +22,15 @@ import {
   IconX,
 } from "@tabler/icons-react";
 import { useMemo, useState } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { slotControl } from "@/api/slotControl";
+import { CompartmentTest } from "@/pages/device/CompartmentTest";
 import { isApiError } from "@/api/client";
 import {
   useDevices,
   useLedStates,
   usePresets,
   useSlots,
-  useTestSlots,
 } from "@/api/hooks";
 import type { CommandResponse } from "@/api/types";
 import { PATTERN_OPTIONS } from "@/api/types";
@@ -50,7 +53,10 @@ export function ManualTest() {
 
   const [deviceId, setDeviceId] = useState<string | null>(null);
   const slotsQ = useSlots(deviceId ? Number(deviceId) : undefined);
-  const test = useTestSlots(deviceId ? Number(deviceId) : 0);
+  const test = useMutation({ mutationFn: ({ name, body }: {
+    name: string; body: Parameters<typeof slotControl.update>[1];
+  }) => slotControl.update(name, body) });
+  const [turnOffRest, setTurnOffRest] = useState(false);
 
   const [selectedSlots, setSelectedSlots] = useState<string[]>([]);
   const [stateName, setStateName] = useState<string | null>(null);
@@ -60,6 +66,7 @@ export function ManualTest() {
   const [history, setHistory] = useState<OutcomeRow[]>([]);
 
   const devices = devicesQ.data ?? [];
+  const deviceName = devices.find(d => String(d.id) === deviceId)?.name;
   const slots = slotsQ.data ?? [];
   const ledStates = ledQ.data ?? [];
   const presets = presetsQ.data ?? [];
@@ -68,7 +75,7 @@ export function ManualTest() {
     () =>
       slots.map((s) => ({
         value: String(s.id),
-        label: `${s.external_slot_id} (idx ${s.slot_index})`,
+        label: `${s.external_slot_id} (${s.layout})`,
       })),
     [slots],
   );
@@ -89,7 +96,7 @@ export function ManualTest() {
   };
 
   const handleSend = async () => {
-    if (!deviceId || selectedSlots.length === 0 || !stateName) {
+    if (!deviceName || selectedSlots.length === 0 || !stateName) {
       notifications.show({
         color: "yellow",
         title: "Missing input",
@@ -98,14 +105,19 @@ export function ManualTest() {
       return;
     }
     try {
-      const res = await test.mutateAsync({
-        slots: selectedSlots.map((id) => ({
-          slotId: Number(id),
+      const lights = (layout: "main" | "alt") => slots
+        .filter(s => selectedSlots.includes(String(s.id)) && s.layout === layout)
+        .map(s => ({
+          externalSlotId: s.external_slot_id,
           stateName,
           pattern,
           patternValue: Number(patternValue) || 0,
-        })),
-        timeoutMs: Number(timeoutMs) || undefined,
+        }));
+      const res = await test.mutateAsync({
+        name: deviceName, body: {
+          slots: lights("main"), altSlots: lights("alt"), turnOffRest,
+          timeoutMs: Number(timeoutMs) || undefined,
+        },
       });
       pushHistory(res, "Slots updated.");
     } catch (e) {
@@ -142,7 +154,7 @@ export function ManualTest() {
     ]);
     notifications.show({
       color: "red",
-      title: "Test slot update failed",
+      title: "Test command failed",
       message,
     });
   };
@@ -151,10 +163,10 @@ export function ManualTest() {
     <Stack>
       <PageHeader
         title="Manual test"
-        description="Send ad-hoc update-slot-state commands directly to the device. Uses the admin slots:test endpoint (§9.5)."
+        description="Test boxes, barcodes and compartments on a device with an active task."
       />
 
-      <ErrorAlert error={devicesQ.error || ledQ.error || presetsQ.error} />
+      <ErrorAlert error={devicesQ.error || ledQ.error || presetsQ.error || slotsQ.error} />
 
       <Card withBorder radius="md" padding="lg">
         <Stack>
@@ -170,6 +182,7 @@ export function ManualTest() {
               onChange={(v) => {
                 setDeviceId(v);
                 setSelectedSlots([]);
+                setTurnOffRest(false);
               }}
               required
             />
@@ -237,6 +250,8 @@ export function ManualTest() {
             />
           </Group>
 
+          <Checkbox label="Turn off all other slots (both layouts)" checked={turnOffRest}
+            onChange={event => setTurnOffRest(event.currentTarget.checked)} />
           <Group justify="flex-end">
             <Button
               size="md"
@@ -250,6 +265,10 @@ export function ManualTest() {
           </Group>
         </Stack>
       </Card>
+
+      {deviceName && <CompartmentTest key={deviceName} deviceName={deviceName} slots={slots}
+        stateName={stateName} pattern={pattern} patternValue={Number(patternValue) || 0}
+        timeoutMs={Number(timeoutMs) || undefined} onAck={pushHistory} onFailure={pushFailure} />}
 
       <Card withBorder radius="md" padding={0}>
         <Group justify="space-between" p="md">

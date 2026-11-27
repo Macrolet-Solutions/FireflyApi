@@ -17,7 +17,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from concurrent.futures import Future
+from collections.abc import Callable
 from datetime import datetime, timezone
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -34,7 +36,7 @@ from firefly_api.db.models import (
     FireflySegment,
     FireflySlot,
 )
-from firefly_api.db.repositories import slots as slots_repo
+from firefly_api.db.repositories import devices as devices_repo, slots as slots_repo
 from firefly_api.firefly.actors import (
     ActorRegistry,
     ActorStatus,
@@ -48,6 +50,7 @@ from firefly_api.firefly.protocol import (
     UpdateSlotStateSlot,
     pattern_from_public_name,
 )
+from firefly_api.firefly.protocol.layouts import SlotLayouts
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +80,15 @@ class FireflyService:
         slots_in: list[dict],
         timeout_ms: int | None,
         client_request_id: str | None,
+        alt_slots_in: list[dict] | None = None,
+        turn_off_rest: bool = False,
     ) -> dict:
         def submit() -> tuple[Future, int]:
             self._ensure_broker_connected()
             actor, device = self._lookup_actor_by_name(device_name)
 
-            slots = self._build_update_slots_from_external(device, slots_in)
+            slots = self._build_update_slots_from_external(device, slots_in) if slots_in or not alt_slots_in else []
+            alt_slots = self._build_update_slots_from_external(device, alt_slots_in, "alt") if alt_slots_in else []
             per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
 
             future: Future = Future()
@@ -90,6 +96,8 @@ class FireflyService:
                 {
                     "type": "submit_update_slot_state",
                     "slots": slots,
+                    "alt_slots": alt_slots,
+                    "turn_off_rest": turn_off_rest,
                     "timeout_ms": per_attempt_ms,
                     "result_future": future,
                 }
@@ -151,20 +159,41 @@ class FireflyService:
         *,
         device_name: str,
         segments_in: list[dict],
+        extend: bool = False,
+        timeout_ms: int | None = None,
+        client_request_id: str | None = None,
     ) -> dict:
         def submit() -> tuple[Future, int]:
             self._ensure_broker_connected()
             actor, device = self._lookup_actor_by_name(device_name)
-            with self._session_factory() as db:
-                slots_repo.replace_dynamic_segments(db, device.id, segments_in)
-                init_slots = self._build_init_slots(db, device.id)
 
-            per_attempt_ms = self._settings.ack_timeout_ms
+            def prepare_slots() -> tuple[SlotLayouts, Callable[[], None]]:
+                mutate = slots_repo.append_dynamic_segments if extend else slots_repo.replace_dynamic_segments
+
+                def apply(db: Session) -> SlotLayouts:
+                    mutate(db, device.id, segments_in, commit=False)
+                    return SlotLayouts(self._build_init_slots(db, device.id),
+                                       self._build_init_slots(db, device.id, "alt"))
+
+                # Preview and roll back. Never hold a SQLite writer lock while waiting for MQTT.
+                with self._session_factory() as db:
+                    layouts = apply(db)
+
+                def commit() -> None:
+                    with self._session_factory() as db:
+                        if apply(db) != layouts:
+                            raise ConflictError("Layout changed before ACK.", error_code="layout_changed")
+                        db.commit()
+                return layouts, commit
+
+            per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
             future: Future = Future()
-            actor.tell(
+            # Serialize layout changes with admission; ask propagates DB/validation
+            # errors to this caller. The MQTT ACK still resolves the separate future.
+            actor.ask(
                 {
-                    "type": "submit_load_slots",
-                    "init_slots": init_slots,
+                    "type": "extend_slots" if extend else "submit_load_slots",
+                    "prepare_slots": prepare_slots,
                     "timeout_ms": per_attempt_ms,
                     "result_future": future,
                 }
@@ -175,13 +204,56 @@ class FireflyService:
         outcome = await self._await_outcome(future, per_attempt_ms)
         return {
             "deviceName": device_name,
-            "status": "loaded",
+            "status": "extended" if extend else "loaded",
             "eventId": outcome.event_id,
             "currentTaskId": outcome.task_id,
-            "clientRequestId": None,
+            "clientRequestId": client_request_id,
         }
 
+    async def release_slots(self, *, device_name: str, timeout_ms: int | None,
+                            client_request_id: str | None) -> dict:
+        return await self._task_operation(device_name, "release_slots", "released",
+                                          timeout_ms, client_request_id)
+
+    async def update_subslot(self, *, device_name: str, slot: dict, alt_slot: dict | None,
+                             timeout_ms: int | None, client_request_id: str | None) -> dict:
+        return await self._task_operation(device_name, "update_subslot", "updated",
+                                          timeout_ms, client_request_id, slot, alt_slot)
+
+    async def _task_operation(self, device_name: str, operation: str, status: str, timeout_ms: int | None,
+                              client_request_id: str | None, slot: dict | None = None,
+                              alt_slot: dict | None = None) -> dict:
+        timeout = timeout_ms or self._settings.ack_timeout_ms
+
+        def submit() -> Future:
+            self._ensure_broker_connected()
+            actor, device = self._lookup_actor_by_name(device_name)
+            future: Future = Future()
+            message: dict[str, Any] = {"type": operation, "timeout_ms": timeout, "result_future": future}
+            if slot is not None:
+                with self._session_factory() as db:
+                    index = db.scalar(select(FireflySlot.slot_index).where(
+                        FireflySlot.device_id == device.id, FireflySlot.layout == "main",
+                        FireflySlot.external_slot_id == slot["bottom_external_slot_id"],
+                    ))
+                if index is None:
+                    raise ValidationFailedError("Unknown bottom external slot ID.", error_code="invalid_external_slot_id")
+                message["slot"] = {"bottom-slot-inx": index, **{k.replace("_", "-"): v for k, v in slot.items()
+                                                               if k != "bottom_external_slot_id"}}
+                if alt_slot:
+                    message["alt_slot"] = self._build_update_slots_from_external(device, [alt_slot], "alt")[0]
+            actor.ask(message)
+            return future
+
+        outcome = await self._await_outcome(await asyncio.to_thread(submit), timeout)
+        return {"deviceName": device_name, "status": status, "eventId": outcome.event_id,
+                "currentTaskId": outcome.task_id, "clientRequestId": client_request_id}
+
     def get_device_status(self, *, device_name: str) -> dict:
+        if self._registry.get_actor(device_name) is None:
+            with self._session_factory() as db:
+                if devices_repo.awaiting_segments(db, device_name):
+                    return {"deviceName": device_name, "status": ActorStatus.AWAITING_SEGMENTS.value}
         actor, _device = self._lookup_actor_by_name(device_name)
         snap = self._snapshot(actor)
         return {
@@ -191,6 +263,7 @@ class FireflyService:
             "macAddress": snap.get("mac_address"),
             "registeredAt": snap.get("registered_at"),
             "lastKeepaliveAt": snap.get("last_keepalive_at"),
+            "telemetry": snap.get("telemetry"),
             "currentTaskId": snap.get("current_task_id"),
         }
 
@@ -275,7 +348,7 @@ class FireflyService:
         def submit() -> tuple[Future, int, str]:
             self._ensure_broker_connected()
             actor, device = self._lookup_actor_by_id(device_id)
-            slots = self._build_update_slots_from_internal(device, slots_in)
+            slots, alt_slots = self._build_update_slots_from_internal(device, slots_in)
             per_attempt_ms = timeout_ms or self._settings.ack_timeout_ms
 
             future: Future = Future()
@@ -283,6 +356,7 @@ class FireflyService:
                 {
                     "type": "submit_update_slot_state",
                     "slots": slots,
+                    "alt_slots": alt_slots,
                     "timeout_ms": per_attempt_ms,
                     "result_future": future,
                 }
@@ -353,7 +427,7 @@ class FireflyService:
             )
 
     def _build_update_slots_from_external(
-        self, device: FireflyDevice, slots_in: list[dict]
+        self, device: FireflyDevice, slots_in: list[dict], layout: str = "main"
     ) -> list[UpdateSlotStateSlot]:
         if not slots_in:
             raise ValidationFailedError(
@@ -365,7 +439,7 @@ class FireflyService:
                 external_id: slot_index
                 for external_id, slot_index in db.execute(
                     select(FireflySlot.external_slot_id, FireflySlot.slot_index)
-                    .where(FireflySlot.device_id == device.id)
+                    .where(FireflySlot.device_id == device.id, FireflySlot.layout == layout)
                 )
             }
             valid_state_names = set(
@@ -375,14 +449,14 @@ class FireflyService:
             self._build_slot_struct(s, slot_map, valid_state_names) for s in slots_in
         ]
 
-    def _build_init_slots(self, db: Session, device_id: int) -> tuple[InitSlotsSlot, ...]:
+    def _build_init_slots(self, db: Session, device_id: int, layout: str = "main") -> tuple[InitSlotsSlot, ...]:
         segments = db.scalars(
             select(FireflySegment).where(FireflySegment.device_id == device_id)
         ).all()
         segment_by_id = {segment.id: segment for segment in segments}
         slots = db.scalars(
             select(FireflySlot)
-            .where(FireflySlot.device_id == device_id)
+            .where(FireflySlot.device_id == device_id, FireflySlot.layout == layout)
             .order_by(FireflySlot.slot_index)
         ).all()
         return tuple(
@@ -398,7 +472,7 @@ class FireflyService:
 
     def _build_update_slots_from_internal(
         self, device: FireflyDevice, slots_in: list[dict]
-    ) -> list[UpdateSlotStateSlot]:
+    ) -> tuple[list[UpdateSlotStateSlot], list[UpdateSlotStateSlot]]:
         if not slots_in:
             raise ValidationFailedError(
                 "At least one slot is required.",
@@ -406,9 +480,9 @@ class FireflyService:
             )
         with self._session_factory() as db:
             slot_map = {
-                slot_id: slot_index
-                for slot_id, slot_index in db.execute(
-                    select(FireflySlot.id, FireflySlot.slot_index)
+                slot_id: (slot_index, layout)
+                for slot_id, slot_index, layout in db.execute(
+                    select(FireflySlot.id, FireflySlot.slot_index, FireflySlot.layout)
                     .where(FireflySlot.device_id == device.id)
                 )
             }
@@ -416,6 +490,7 @@ class FireflyService:
                 db.scalars(select(FireflyLedState.name)).all()
             )
         result: list[UpdateSlotStateSlot] = []
+        alt_result: list[UpdateSlotStateSlot] = []
         for s in slots_in:
             slot_id = s["slot_id"]
             if slot_id not in slot_map:
@@ -425,15 +500,16 @@ class FireflyService:
                     error_code="invalid_slot_id",
                 )
             self._validate_state_and_pattern(s, valid_state_names)
-            result.append(
+            slot_index, layout = slot_map[slot_id]
+            (alt_result if layout == "alt" else result).append(
                 UpdateSlotStateSlot(
-                    slot_inx=slot_map[slot_id],
+                    slot_inx=slot_index,
                     to_state=s["state_name"],
                     pattern=int(pattern_from_public_name(s["pattern"])),
                     pattern_value=s.get("pattern_value", 0),
                 )
             )
-        return result
+        return result, alt_result
 
     def _build_slot_struct(
         self,
@@ -498,6 +574,11 @@ class FireflyService:
 
     def _raise_for_failure(self, failure: CommandFailure) -> None:
         status_map = {
+            "layout_sync_failed": (503, "layout_sync_failed"),
+            "awaiting_segments": (409, "awaiting_segments"),
+            "task_active": (409, "task_active"),
+            "no_active_task": (409, "no_active_task"),
+            "command_pending": (409, "command_pending"),
             "device_offline": (409, "device_offline"),
             "device_re_registering": (503, "device_re_registering"),
             "device_resetting": (503, "device_resetting"),

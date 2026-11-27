@@ -58,6 +58,22 @@ def reset_topic(version: str, device_name: str) -> str:
     return f"ff/{version}/{device_name}/reset"
 
 
+def compact_slots_topic(version: str, device_name: str) -> str:
+    return f"ff/{version}/{device_name}/init-slots-compact"
+
+
+def extend_slots_topic(version: str, device_name: str) -> str:
+    return f"ff/{version}/{device_name}/extend-slots"
+
+
+def release_slots_topic(version: str, device_name: str) -> str:
+    return f"ff/{version}/{device_name}/release-slots"
+
+
+def update_subslot_topic(version: str, device_name: str) -> str:
+    return f"ff/{version}/{device_name}/update-subslot"
+
+
 # Inbound builders (mainly for tests / device simulators) --------------------
 
 

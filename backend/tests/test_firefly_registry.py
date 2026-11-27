@@ -44,7 +44,7 @@ def _stop_pykka_actors() -> Any:
 def settings() -> RuntimeSettings:
     return RuntimeSettings(
         firefly_interface_version=VERSION,
-        ack_timeout_ms=50,
+        ack_timeout_ms=5000,
         ack_max_retries=0,
         keepalive_disconnect_after_seconds=60.0,
     )
@@ -128,10 +128,9 @@ def test_start_all_subscribes_and_spawns_actors(
         assert f"ptm/{VERSION}/+/error" in mqtt.subscriptions
         assert f"ptm/{VERSION}/+/keepalive" in mqtt.subscriptions
         assert set(reg.device_names()) == {"FF01", "FF02"}
-        # Each actor publishes an init-slots on boot.
-        _wait_until(
-            lambda: sum(1 for t in mqtt.topics() if t.endswith("/init-slots")) == 2
-        )
+        for name in reg.device_names():
+            assert _snap(reg.get_actor(name))["current_task_id"] is None
+        assert mqtt.topics() == []
     finally:
         reg.stop_all()
 
@@ -198,22 +197,11 @@ def test_ack_routed_by_device_name_in_topic(
         _seed_two_devices(db)
     reg.start_all()
     try:
-        # Wait for both init-slots publishes.
-        _wait_until(
-            lambda: sum(1 for t in mqtt.topics() if t.endswith("/init-slots")) >= 2
-        )
-        # Find the init-slots event_id for FF01.
-        init_event_ids: dict[str, str] = {}
-        for topic, raw in list(mqtt.published):
-            if topic.endswith("/init-slots"):
-                body = json.loads(raw)
-                for name in ("FF01", "FF02"):
-                    if f"/{name}/" in topic:
-                        init_event_ids[name] = body["event-id"]
-        assert "FF01" in init_event_ids
-
-        # Send the ACK for FF01 only.
-        ack_payload = json.dumps({"event-id": init_event_ids["FF01"]}).encode("utf-8")
+        for name in ("FF01", "FF02"):
+            mqtt.register_device(VERSION, name)
+            assert _snap(reg.get_actor(name))["pending_command_type"] == "register_response"
+        event_id = mqtt.last_payload("/FF01/register-resp")["event-id"]
+        ack_payload = json.dumps({"event-id": event_id}).encode("utf-8")
         mqtt.inject(ack_topic(VERSION, "FF01"), ack_payload)
 
         _wait_until(
@@ -233,28 +221,20 @@ def test_error_routed_by_device_name(
         _seed_two_devices(db)
     reg.start_all()
     try:
-        _wait_until(
-            lambda: sum(1 for t in mqtt.topics() if t.endswith("/init-slots")) >= 2
-        )
-        # Find FF01's init-slots event_id.
-        ff01_event: str | None = None
-        for topic, raw in list(mqtt.published):
-            if topic.endswith("/init-slots") and "/FF01/" in topic:
-                ff01_event = json.loads(raw)["event-id"]
-                break
-        assert ff01_event is not None
+        mqtt.register_device(VERSION, "FF01")
+        assert _snap(reg.get_actor("FF01"))["pending_command_type"] == "register_response"
+        ff01_event = mqtt.last_payload("/FF01/register-resp")["event-id"]
 
         err_payload = json.dumps(
             {
                 "event-id": ff01_event,
-                "error-code": 1,
+                "error-code": "REGISTRATION_REJECTED",
                 "error-descr": "x",
             }
         ).encode("utf-8")
         mqtt.inject(error_topic(VERSION, "FF01"), err_payload)
-        _wait_until(
-            lambda: _snap(reg.get_actor("FF01"))["status"] == ActorStatus.OFFLINE.value
-        )
+        assert _snap(reg.get_actor("FF01"))["status"] == ActorStatus.REGISTER_ERROR.value
+        assert _snap(reg.get_actor("FF02"))["status"] == ActorStatus.UNKNOWN.value
     finally:
         reg.stop_all()
 

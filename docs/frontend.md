@@ -4,8 +4,8 @@
 
 | Item | Value |
 |---|---|
-| Document version | 0.3 |
-| Document date | 2026-10-06 |
+| Document version | 0.4 |
+| Document date | 2026-11-27 |
 | Guide scope | Frontend use for warehouse operations and maintenance |
 | Guide status | Draft with screenshots and diagram placeholders |
 | Product | Macrolet Firefly API Service |
@@ -174,6 +174,16 @@ A dynamic layout is a layout that may change from one operation to the next. For
 
 For most users, the main rule is: if a segment is dynamic, the frontend shows the slots but does not allow manual editing of those slots.
 
+Each physical segment has **one** static/dynamic mode, but **two** independent slot maps. `main` follows the boxes; `alt` follows the fixed barcode labels. Both maps start at the beginning of the same strip. Positions and LED widths are counted separately in each map.
+
+```text
+Same strip, left to right:
+main   |       box A       |   box B   |
+alt    | tag 1 | tag 2 | tag 3 | tag 4 |
+```
+
+In a picking tour the warehouse system chooses the barcode nearest the assigned box. It can light both in one update: only illuminated barcode LEDs take precedence; the rest of the box remains visible. A new task initializes both layouts, never inheriting an earlier task's barcodes.
+
 <figure class="concept-figure">
   <img src="pdf/assets/diagram-static-vs-dynamic-layout.svg" alt="Diagram comparing static fixed slots with dynamic layouts that change per route." />
   <figcaption>Static layouts keep the same slot positions. Dynamic layouts can change by route, job, box size, or active position list.</figcaption>
@@ -216,7 +226,8 @@ Status meanings:
 
 | Status | Meaning | Typical action |
 |---|---|---|
-| `online` | The device is connected and has accepted its slot configuration. | No action needed. |
+| `awaiting_segments` | No physical segments are configured. This takes precedence over liveness, even if a keepalive arrives. | Add a segment, then wait for successful registration. Removing the last segment restores this status. |
+| `online` | Registration is acknowledged; the device may be idle or working. | Check Service task ID to distinguish an active task from idle. |
 | `offline` | The device is not currently communicating as expected. | Check power, network, broker, and event log. |
 | `unknown` | The service does not yet have enough recent information. | Wait briefly, then check the device detail and event log. |
 | `register_error` | The device tried to register but configuration was not accepted. | Check device name, LED states, and segment setup. |
@@ -289,12 +300,17 @@ Important actions:
 
 | Action | Use when | What happens |
 |---|---|---|
-| Reinitialize | Slots changed. | Sends the current slot layout to the controller again. |
+| Reinitialize | The device is registered and idle. | Starts a task with the configured slots after ACK. |
+| Release slots | The tour is complete and a task is active. | Confirm to turn off both maps and any compartment projection. Only a matching ACK ends the task; the controller stays online without rebooting. |
 | Reset device | LED states or segments changed, or the controller needs a restart. | The controller resets and registers again. |
 | Stop actor | Support or maintenance is isolating a runtime issue. | The service stops managing that device until restarted. |
 | Start actor | The actor was stopped. | The service resumes managing that device. |
 
 For normal users, the most common actions are Reset device and Reinitialize.
+
+Read **Last keepalive received** as a reception time, not the measurement time. The latest keepalive can report free memory (bytes), voltage (V), charge (%), consumed energy (Wh) and the device-reported task ID. A missing value is unknown, not zero. The reported ID is diagnostic; only **Service task ID** identifies the task accepted by the service. In **Battery history**, select Charge or Voltage and browse 24-hour windows; gaps are missing readings, not battery drops.
+
+**Preview** draws the saved configuration, not live illumination. Follow each channel from the controller at the bottom to successive segments above it. The hollow ring is the wire input: it is on the left for ascending LED indices and on the right for descending indices. Main slots (teal) and alternative slots (purple) are two independent lanes over the same LEDs. Both read left to right by position within the segment, even when the wire runs right to left. Hover, tap or keyboard-focus a slot to inspect its external ID, controller index and physical LED range.
 
 ## Segments Tab
 
@@ -354,16 +370,17 @@ Fields:
 | Field | Meaning |
 |---|---|
 | External slot ID | The business identifier used by the warehouse system. |
+| Layout | Choose `main` for a box or `alt` for a barcode. Edit keeps the layout; both maps use external IDs, not firmware indices. |
 | Label | Optional friendly label for users. |
 | Segment | Physical segment where the slot is located. |
 | Position | Order of the slot inside the segment. |
 | Number of LEDs | How many LEDs are assigned to this slot. |
 
-After adding, editing, deleting, or importing static slots, reinitialize the device.
+After adding, editing, deleting, or importing static slots, reinitialize the registered, idle device. If a tour is underway, coordinate its completion and release it first.
 
 Use **Remove all slots** to clear every slot from the selected device after confirmation, including static and dynamic slots hidden by the current segment filter. Segments and other devices are unchanged. This cannot be undone; export a backup first if needed, then reinitialize the device after removal.
 
-Import and export are useful for fixed installations with many slots. Export creates an Excel file that can be reviewed or used as a backup. Import replaces the current static slot layout for the device, so it should be used carefully.
+**Export XLSX** includes both layouts, regardless of filter. Keep the final `layout` column (`main` or `alt`) on import. Older six-column files without it are read as `main`. **Import XLSX replaces the whole device's slot list**, not just the visible rows or one layout: include both maps to keep them and review the confirmation before continuing.
 
 Dynamic slots may appear in the table, but they are managed by the warehouse system and cannot be edited manually from this tab.
 
@@ -453,6 +470,27 @@ Typical flow:
 
 A successful result means the device acknowledged the command. A failed or timed-out result means the service did not receive the expected confirmation from the controller.
 
+### Picking a compartment
+
+Start with an active task. For a whole-box pick, select the main box and optionally the alt barcode in **Slots** and click **Send**. Leave **Turn off all other slots** unchecked to preserve previous lights; check it to turn off unlisted slots in both layouts.
+
+For a subdivided box, open **Compartment test** instead. Select the bottom box by external ID, choose a background and highlight RGB (`0xRRGGBB`), and enter a start and LED count for each level. Optionally select the barcode; it uses the LED state, pattern and value above the test. Click **Test compartment**, check Recent outcomes for the ACK, then verify the physical lights.
+
+Example: a 20-LED box with four compartments. `#` = highlight; `.` = background. Positions are relative to the box, starting at 1; start 0 disables highlighting on that level only.
+
+```text
+                   Lower-left pick          Upper-right pick
+Upper (aligned)    [..........|..........]  [..........|##########]
+Lower (box)        [##########|..........]  [..........|..........]
+LED position        1       10 11      20    1       10 11      20
+Bottom start,count         1,10                     0,0
+Top start,count            0,0                     11,10
+```
+
+The upper strip is **segment number + 1 in the same channel**, not the next slot. Mount the segments physically aligned, number them bottom to top and use equal LED counts throughout that channel. If the light appears on the wrong shelf, check installation and numbering before changing slot IDs.
+
+During the tour, the warehouse system can **extend** a dynamic layout as orders arrive without moving existing indices or starting a new task. At the end, choose **Device detail → Release slots** and wait for confirmation before starting the next tour. Turning LEDs off alone does not release the task.
+
 ## Event Log Page
 
 The Event Log is the detailed history of what the Firefly API Service has seen and done.
@@ -532,5 +570,6 @@ A useful rule of thumb:
 
 | Document version | Date | Notes |
 |---|---|---|
+| 0.4 | 2026-11-27 | Box and barcode layouts, compartment picks, task release and keepalive telemetry. |
 | 0.1 | 2026-07-01 | Initial frontend user guide. |
 | 0.2 | 2026-07-01 | Reworked for non-programmer operational users, added screenshots and concept diagrams. |

@@ -168,13 +168,15 @@ class FireflySlot(Base, _Timestamped):
     __tablename__ = "firefly_slots"
     __table_args__ = (
         UniqueConstraint(
-            "device_id", "slot_index", name="uq_firefly_slots_device_slot_index"
+            "device_id", "layout", "slot_index", name="uq_firefly_slots_device_layout_index"
         ),
         UniqueConstraint(
             "device_id",
+            "layout",
             "external_slot_id",
-            name="uq_firefly_slots_device_external_slot_id",
+            name="uq_firefly_slots_device_layout_external_id",
         ),
+        CheckConstraint("layout IN ('main', 'alt')", name="ck_firefly_slots_layout"),
         CheckConstraint("slot_index >= 1", name="ck_firefly_slots_slot_index_ge_1"),
         CheckConstraint(
             "segment_position >= 1",
@@ -193,6 +195,9 @@ class FireflySlot(Base, _Timestamped):
         Integer,
         ForeignKey("firefly_segments.id", ondelete="RESTRICT"),
         nullable=False,
+    )
+    layout: Mapped[str] = mapped_column(
+        String(4), nullable=False, default="main", server_default="main"
     )
     slot_index: Mapped[int] = mapped_column(Integer, nullable=False)
     external_slot_id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -269,3 +274,15 @@ class FireflyEvent(Base):
     )
 
     device: Mapped[FireflyDevice] = relationship(back_populates="events")
+
+
+class BatterySample(Base):
+    __tablename__ = "firefly_battery_samples"
+    __table_args__ = (Index("ix_battery_device_received", "device_id", "received_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    device_id: Mapped[int] = mapped_column(ForeignKey("firefly_devices.id", ondelete="CASCADE"))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    batt_v: Mapped[float | None]
+    batt_soc: Mapped[float | None]
+    batt_wh: Mapped[float | None]

@@ -38,7 +38,7 @@ from firefly_api.firefly.protocol import (
     SegmentOut,
     UpdateSlotStateSlot,
 )
-from tests.firefly_helpers import FakePublisher
+from tests.firefly_helpers import FakePublisher, activate_actor, register_actor, submit_command
 
 
 VERSION = "v01.04"
@@ -55,7 +55,7 @@ def _stop_pykka_actors() -> Any:
 def settings() -> RuntimeSettings:
     return RuntimeSettings(
         firefly_interface_version=VERSION,
-        ack_timeout_ms=50,
+        ack_timeout_ms=5000,
         ack_max_retries=1,
         keepalive_disconnect_after_seconds=60.0,
     )
@@ -134,26 +134,23 @@ def test_db_event_log_persists_records(
 # ----------------------------------------------------------------- actor wiring ----
 
 
-def test_actor_emits_init_slots_sent_on_boot(settings: RuntimeSettings) -> None:
+def test_actor_does_not_log_init_slots_on_boot(settings: RuntimeSettings) -> None:
     publisher = FakePublisher()
     log = InMemoryEventLog()
-    FireflyDeviceActor.start(
+    ref = FireflyDeviceActor.start(
         config=_make_config(),
         settings=settings,
         publisher=publisher,
         event_log=log,
     )
-    _wait_until(lambda: EventType.INIT_SLOTS_SENT in log.types_for(42))
-    types = log.types_for(42)
-    # The boot ACK timeout is short, so we may also see RETRY/TIMEOUT
-    # rows; we only care that INIT_SLOTS_SENT is first.
-    assert types[0] == EventType.INIT_SLOTS_SENT
+    ref.ask({"type": "get_snapshot"}, timeout=2)
+    assert EventType.INIT_SLOTS_SENT not in log.types_for(42)
 
 
 def test_actor_logs_full_registration_flow(settings: RuntimeSettings) -> None:
     publisher = FakePublisher()
     log = InMemoryEventLog()
-    cfg = _make_config(with_slots=False)  # avoid the boot init-slots noise
+    cfg = _make_config()
     ref = FireflyDeviceActor.start(
         config=cfg, settings=settings, publisher=publisher, event_log=log
     )
@@ -183,12 +180,14 @@ def test_actor_logs_full_registration_flow(settings: RuntimeSettings) -> None:
 def test_actor_logs_retry_and_timeout(settings: RuntimeSettings) -> None:
     publisher = FakePublisher()
     log = InMemoryEventLog()
-    FireflyDeviceActor.start(
+    ref = FireflyDeviceActor.start(
         config=_make_config(),
         settings=settings,
         publisher=publisher,
         event_log=log,
     )
+    register_actor(ref, publisher, VERSION, DEVICE)
+    submit_command(ref, "submit_reinitialize", timeout_ms=50)
     # No ACK arrives; with ack_max_retries=1 we get one initial publish, one
     # retry, then a timeout row.
     _wait_until(lambda: EventType.TIMEOUT in log.types_for(42), timeout_s=2.0)
@@ -209,10 +208,7 @@ def test_actor_logs_error_received_and_task_id_recovery(
         publisher=publisher,
         event_log=log,
     )
-    _wait_until(lambda: EventType.INIT_SLOTS_SENT in log.types_for(42))
-    init_event = publisher.last_payload("/init-slots")["event-id"]
-    ref.tell({"type": "ack", "event_id": init_event})
-    _wait_until(lambda: EventType.ACK_RECEIVED in log.types_for(42))
+    activate_actor(ref, publisher, VERSION, DEVICE)
 
     future: Future = Future()
     ref.tell(
@@ -235,11 +231,8 @@ def test_actor_logs_error_received_and_task_id_recovery(
         }
     )
 
-    _wait_until(lambda: EventType.ERROR_RECEIVED in log.types_for(42))
-    # After the recovery, the actor publishes a fresh init-slots.
-    _wait_until(
-        lambda: log.types_for(42).count(EventType.INIT_SLOTS_SENT) >= 2
-    )
+    ref.ask({"type": "get_snapshot"}, timeout=2)
+    assert log.types_for(42).count(EventType.INIT_SLOTS_SENT) == 1
     err_rows = [r for r in log.records if r.event_type == EventType.ERROR_RECEIVED]
     assert err_rows[0].error_code == ERROR_TASK_ID_MISMATCH
 

@@ -503,3 +503,32 @@ def test_unknown_slot_returns_404(client: TestClient, device: dict) -> None:
     r = client.get(f"{_slot_url(device['id'])}/9999")
     assert r.status_code == 404
     assert r.json()["errorCode"] == "slot_not_found"
+
+
+def test_layouts_share_segment_mode_not_capacity_or_slot_namespace(
+    client: TestClient, device: dict, segment: dict
+) -> None:
+    url = _slot_url(device["id"])
+    row = {
+        "external_slot_id": "S", "channel_num": 1, "segment_num_in_channel": 1,
+        "num_leds": 100, "segment_position": 1,
+    }
+    response = client.put(f"{url}:replace", json={"slots": [row, {**row, "layout": "alt"}]})
+    assert response.status_code == 200, response.text
+    main, alt = response.json()
+    assert [(s["layout"], s["slot_index"]) for s in (main, alt)] == [("main", 1), ("alt", 1)]
+    assert client.get(url, params={"layout": "alt"}).json() == [alt]
+    assert client.get(url, params={"layout": "other"}).status_code == 422
+    assert client.put(f"{url}/{alt['id']}", json={
+        "external_slot_id": "S", "num_leds": 120,
+    }).status_code == 200
+    segment_url = f"/api/v1/admin/fireflies/{device['id']}/segments/{segment['id']}"
+    resize = {**segment, "last_led_index": 121}
+    assert client.put(segment_url, json=resize).status_code == 200
+    assert client.put(segment_url, json={**resize, "last_led_index": 119}).status_code == 422
+    assert client.delete(f"{url}/{main['id']}").status_code == 204
+    assert client.put(segment_url, json={**resize, "mode": "dynamic"}).status_code == 409
+    post = {"segment_id": segment["id"], "num_leds": 1, "segment_position": 2,
+            "external_slot_id": "Z", "layout": "alt"}
+    assert client.post(url, json=post).json()["slot_index"] == 2
+    assert client.post(url, json={**post, "layout": "main"}).json()["slot_index"] == 1

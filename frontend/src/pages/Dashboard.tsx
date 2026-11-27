@@ -28,7 +28,7 @@ import { useDeviceStatusesByName } from "@/lib/deviceStatus";
 import { ErrorAlert } from "@/components/ErrorAlert";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusDot } from "@/components/StatusDot";
-import { fmtAbs, fmtRel } from "@/lib/format";
+import { fmtAbs, fmtReading, fmtRel } from "@/lib/format";
 
 interface CountTileProps {
   label: string;
@@ -64,7 +64,7 @@ export function Dashboard() {
   const statuses = useDeviceStatusesByName(devices.map((d) => d.name));
 
   const counts = useMemo(() => {
-    const c = { online: 0, offline: 0, register_error: 0, unknown: 0 };
+    const c = { online: 0, offline: 0, register_error: 0, awaiting_segments: 0, unknown: 0 };
     for (const device of devices) {
       const s = statuses[device.name];
       if (s) c[s.status] += 1;
@@ -87,7 +87,7 @@ export function Dashboard() {
 
       <ErrorAlert error={devicesQ.error || brokersQ.error || eventsQ.error} />
 
-      <SimpleGrid cols={{ base: 1, sm: 2, md: 4 }} spacing="md">
+      <SimpleGrid cols={{ base: 1, sm: 2, md: 5 }} spacing="md">
         <CountTile
           label="Online"
           value={counts.online}
@@ -105,6 +105,12 @@ export function Dashboard() {
           value={counts.register_error}
           icon={<IconAlertOctagon size={22} />}
           color="orange"
+        />
+        <CountTile
+          label="Awaiting segments"
+          value={counts.awaiting_segments}
+          icon={<IconHelpHexagon size={22} />}
+          color="blue"
         />
         <CountTile
           label="Unknown"
@@ -141,6 +147,7 @@ export function Dashboard() {
                     color: "orange",
                   },
                   { value: (counts.unknown / total) * 100, color: "gray" },
+                  { value: (counts.awaiting_segments / total) * 100, color: "blue" },
                 ]}
               />
               <Text size="xs" c="dimmed">
@@ -186,7 +193,10 @@ export function Dashboard() {
                       <Table.Th>Name</Table.Th>
                       <Table.Th>Status</Table.Th>
                       <Table.Th>Firmware</Table.Th>
-                      <Table.Th>Last keepalive</Table.Th>
+                      <Table.Th>Battery</Table.Th>
+                      <Table.Th>Free memory</Table.Th>
+                      <Table.Th>Reported task</Table.Th>
+                      <Table.Th>Last received</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -219,6 +229,9 @@ export function Dashboard() {
                           <Table.Td>
                             <Text size="sm">{s?.firmwareVersion || "—"}</Text>
                           </Table.Td>
+                          <Table.Td>{fmtReading(s?.telemetry?.battSoc, "%")} / {fmtReading(s?.telemetry?.battV, "V")}</Table.Td>
+                          <Table.Td>{fmtReading(s?.telemetry?.freeMemory, "B")}</Table.Td>
+                          <Table.Td>{s?.telemetry?.reportedTaskId ?? "—"}</Table.Td>
                           <Table.Td>
                             <Text size="sm" c="dimmed">
                               {fmtRel(s?.lastKeepaliveAt)}

@@ -8,7 +8,7 @@ an incoming payload.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, FiniteFloat, field_validator
 
 # Inbound payloads -----------------------------------------------------------
 
@@ -53,8 +53,14 @@ class KeepaliveIn(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    free_memory: int | None = Field(default=None, alias="free-memory")
-    battery: int | None = Field(default=None, alias="battery")
+    free_memory: int | None = Field(
+        default=None, ge=0, validation_alias=AliasChoices("free-mem", "free-memory"),
+        serialization_alias="free-mem",
+    )
+    batt_v: FiniteFloat | None = Field(default=None, alias="batt-v")
+    batt_soc: FiniteFloat | None = Field(default=None, alias="batt-soc")
+    batt_wh: FiniteFloat | None = Field(default=None, alias="batt-wh")
+    reported_task_id: str | None = Field(default=None, alias="curr-task-id")
 
 
 # Outbound payloads ----------------------------------------------------------
@@ -119,6 +125,7 @@ class InitSlotsOut(BaseModel):
     task_id: str = Field(alias="task-id")
     num_slots: int = Field(alias="num-slots")
     slots: list[InitSlotsSlot]
+    alt_slots: list[InitSlotsSlot] = Field(default_factory=list, alias="alt-slots")
 
 
 class UpdateSlotStateSlot(BaseModel):
@@ -140,6 +147,8 @@ class UpdateSlotStateOut(BaseModel):
     event_id: str = Field(alias="event-id")
     task_id: str = Field(alias="task-id")
     slots: list[UpdateSlotStateSlot]
+    alt_slots: list[UpdateSlotStateSlot] = Field(default_factory=list, alias="alt-slots")
+    turn_off_rest: bool = Field(default=False, alias="turn-off-rest")
 
 
 class UpdateAllSlotsOut(BaseModel):

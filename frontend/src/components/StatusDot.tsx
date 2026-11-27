@@ -11,6 +11,7 @@ const HUMAN: Record<DeviceStatusValue, string> = {
   online: "Online",
   offline: "Offline",
   register_error: "Register error",
+  awaiting_segments: "Awaiting segments",
 };
 
 export function StatusDot({ status, label = true }: Props) {

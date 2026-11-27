@@ -2,7 +2,7 @@
 
 Key business rules enforced here:
 
-- ``slot_index`` is **server-assigned** per device. Clients must not send it
+- ``slot_index`` is **server-assigned** per device and layout. Clients must not send it
     (the schema does not include the field on Create/Update, so this is also
     blocked at the API edge). It is compacted after deletes so firmware always
     receives a gap-free 1-based sequence across the whole controller/device.
@@ -12,7 +12,7 @@ Key business rules enforced here:
 - ``segment_position`` is the slot's relative position within the segment, not
     a starting LED index. Slots in a segment are physically adjacent, so the total
     configured slot LED count must fit inside the segment and positions must be
-    unique within the segment.
+    unique within each layout of the segment.
 """
 
 from __future__ import annotations
@@ -34,18 +34,18 @@ from firefly_api.schemas.slots import (
     FireflySlotCreate,
     FireflySlotImportRow,
     FireflySlotUpdate,
+    SlotLayout,
 )
 
 
-def list_for_device(db: Session, device_id: int) -> list[FireflySlot]:
+def list_for_device(
+    db: Session, device_id: int, layout: SlotLayout | None = None
+) -> list[FireflySlot]:
     devices_repo.get_by_id(db, device_id)
-    return list(
-        db.scalars(
-            select(FireflySlot)
-            .where(FireflySlot.device_id == device_id)
-            .order_by(FireflySlot.slot_index)
-        )
-    )
+    query = select(FireflySlot).where(FireflySlot.device_id == device_id)
+    if layout is not None:
+        query = query.where(FireflySlot.layout == layout)
+    return list(db.scalars(query.order_by(FireflySlot.layout.desc(), FireflySlot.slot_index)))
 
 
 def get_by_id(db: Session, device_id: int, slot_id: int) -> FireflySlot:
@@ -58,26 +58,25 @@ def get_by_id(db: Session, device_id: int, slot_id: int) -> FireflySlot:
     return slot
 
 
-def _next_slot_index(db: Session, device_id: int) -> int:
-    """Return the next 1-based ``slot_index`` for the device."""
+def _next_slot_index(db: Session, device_id: int, layout: str) -> int:
     current_max = db.scalar(
         select(FireflySlot.slot_index)
-        .where(FireflySlot.device_id == device_id)
+        .where(FireflySlot.device_id == device_id, FireflySlot.layout == layout)
         .order_by(FireflySlot.slot_index.desc())
         .limit(1)
     )
     return (current_max or 0) + 1
 
 
-def _compact_slot_indexes(db: Session, device_id: int) -> None:
+def _compact_slot_indexes(db: Session, device_id: int, layout: str) -> None:
     slots = list(
         db.scalars(
             select(FireflySlot)
-            .where(FireflySlot.device_id == device_id)
+            .where(FireflySlot.device_id == device_id, FireflySlot.layout == layout)
             .order_by(FireflySlot.slot_index, FireflySlot.id)
         )
     )
-    if not slots:
+    if all(slot.slot_index == index for index, slot in enumerate(slots, start=1)):
         return
 
     temp_index = max(slot.slot_index for slot in slots) + len(slots) + 1
@@ -151,12 +150,13 @@ def create(db: Session, device_id: int, data: FireflySlotCreate) -> FireflySlot:
         segment=segment,
         segment_position=data.segment_position,
         num_leds=data.num_leds,
-        siblings=list(segment.slots),
+        siblings=[s for s in segment.slots if s.layout == data.layout],
     )
     slot = FireflySlot(
         device_id=device_id,
         segment_id=data.segment_id,
-        slot_index=_next_slot_index(db, device_id),
+        layout=data.layout,
+        slot_index=_next_slot_index(db, device_id, data.layout),
         external_slot_id=data.external_slot_id,
         label=data.label,
         segment_position=data.segment_position,
@@ -192,13 +192,14 @@ def replace_for_device(
         for segment in segments
     }
     import_errors: list[dict[str, object]] = []
-    external_slot_rows: dict[str, int] = {}
-    segment_position_rows: dict[tuple[int, int], int] = {}
-    led_totals: defaultdict[int, int] = defaultdict(int)
+    external_slot_rows: dict[tuple[str, str], int] = {}
+    segment_position_rows: dict[tuple[int, str, int], int] = {}
+    led_totals: defaultdict[tuple[int, str], int] = defaultdict(int)
     segment_by_row: list[FireflySegment | None] = []
 
     for index, row in enumerate(rows, start=1):
-        external_seen_at = external_slot_rows.get(row.external_slot_id)
+        external_key = (row.layout, row.external_slot_id)
+        external_seen_at = external_slot_rows.get(external_key)
         if external_seen_at is not None:
             import_errors.append(
                 {
@@ -211,7 +212,7 @@ def replace_for_device(
                 }
             )
         else:
-            external_slot_rows[row.external_slot_id] = index
+            external_slot_rows[external_key] = index
 
         segment = segment_by_key.get((row.channel_num, row.segment_num_in_channel))
         segment_by_row.append(segment)
@@ -240,7 +241,7 @@ def replace_for_device(
             )
             continue
 
-        position_key = (segment.id, row.segment_position)
+        position_key = (segment.id, row.layout, row.segment_position)
         position_seen_at = segment_position_rows.get(position_key)
         if position_seen_at is not None:
             import_errors.append(
@@ -255,15 +256,16 @@ def replace_for_device(
             )
         else:
             segment_position_rows[position_key] = index
-        led_totals[segment.id] += row.num_leds
+        led_totals[(segment.id, row.layout)] += row.num_leds
 
     segment_by_id = {segment.id: segment for segment in segments}
-    for segment_id, total_leds in led_totals.items():
+    for (segment_id, layout), total_leds in led_totals.items():
         segment = segment_by_id[segment_id]
         if total_leds > segment.led_count:
             import_errors.append(
                 {
                     "field": "num_leds",
+                    "layout": layout,
                     "message": (
                         f"Total slot LEDs ({total_leds}) for ch "
                         f"{segment.channel_num} / seg "
@@ -287,20 +289,20 @@ def replace_for_device(
         db.delete(slot)
     db.flush()
 
-    new_slots = [
-        FireflySlot(
+    indexes: defaultdict[str, int] = defaultdict(int)
+    for row, segment in zip(rows, segment_by_row, strict=True):
+        assert segment is not None  # validated above
+        indexes[row.layout] += 1
+        db.add(FireflySlot(
             device_id=device_id,
-            segment_id=segment_by_row[index].id,
-            slot_index=index + 1,
+            segment_id=segment.id,
+            layout=row.layout,
+            slot_index=indexes[row.layout],
             external_slot_id=row.external_slot_id,
             label=row.label,
             segment_position=row.segment_position,
             num_leds=row.num_leds,
-        )
-        for index, row in enumerate(rows)
-        if segment_by_row[index] is not None
-    ]
-    db.add_all(new_slots)
+        ))
     try:
         db.commit()
     except IntegrityError as exc:
@@ -316,118 +318,89 @@ def replace_dynamic_segments(
     db: Session,
     device_id: int,
     segments_in: list[dict],
+    *,
+    commit: bool = True,
 ) -> list[FireflySlot]:
-    devices_repo.get_by_id(db, device_id)
-    segments = list(
-        db.scalars(
+    """Replace both layouts of each named segment (an omitted list is empty)."""
+    return _write_dynamic_segments(db, device_id, segments_in, append=False, commit=commit)
+
+
+def append_dynamic_segments(
+    db: Session, device_id: int, segments_in: list[dict], *, commit: bool = True
+) -> list[FireflySlot]:
+    """Append within each layout; never move an existing position or controller index."""
+    return _write_dynamic_segments(db, device_id, segments_in, append=True, commit=commit)
+
+
+def _write_dynamic_segments(
+    db: Session, device_id: int, segments_in: list[dict], *, append: bool, commit: bool
+) -> list[FireflySlot]:
+    existing = list_for_device(db, device_id)
+    segments = {
+        (segment.channel_num, segment.segment_num_in_channel): segment
+        for segment in db.scalars(
             select(FireflySegment).where(FireflySegment.device_id == device_id)
         )
-    )
-    segment_by_key = {
-        (segment.channel_num, segment.segment_num_in_channel): segment
-        for segment in segments
     }
-
     errors: list[dict[str, object]] = []
-    seen_segments: dict[tuple[int, int], int] = {}
-    target_segments: list[FireflySegment] = []
-    led_totals: defaultdict[int, int] = defaultdict(int)
-    new_external_ids: dict[str, tuple[int, int]] = {}
-
-    for segment_index, segment_in in enumerate(segments_in, start=1):
-        key = (segment_in["channel_num"], segment_in["segment_num_in_channel"])
-        seen_at = seen_segments.get(key)
-        if seen_at is not None:
-            errors.append(
-                {
-                    "segment": segment_index,
-                    "field": "channelNum,segmentNumInChannel",
-                    "message": f"Duplicate segment also used at index {seen_at}.",
-                }
-            )
-            continue
-        seen_segments[key] = segment_index
-
-        segment = segment_by_key.get(key)
+    targets: set[int] = set()
+    inputs: list[tuple[int, FireflySegment, dict]] = []
+    for i, item in enumerate(segments_in, start=1):
+        key = (item["channel_num"], item["segment_num_in_channel"])
+        segment = segments.get(key)
         if segment is None:
-            errors.append(
-                {
-                    "segment": segment_index,
-                    "field": "channelNum,segmentNumInChannel",
-                    "message": (
-                        f"Segment ch {key[0]} / seg {key[1]} does not exist."
-                    ),
-                }
-            )
+            message = f"Segment ch {key[0]} / seg {key[1]} does not exist."
+        elif segment.id in targets:
+            message = f"Duplicate segment ch {key[0]} / seg {key[1]}."
+        elif segment.mode != SEGMENT_MODE_DYNAMIC:
+            message = f"Segment ch {key[0]} / seg {key[1]} is not dynamic."
+        else:
+            targets.add(segment.id)
+            inputs.append((i, segment, item))
             continue
-        if segment.mode != SEGMENT_MODE_DYNAMIC:
-            errors.append(
-                {
-                    "segment": segment_index,
-                    "field": "channelNum,segmentNumInChannel",
-                    "message": f"Segment ch {key[0]} / seg {key[1]} is not dynamic.",
-                }
-            )
+        errors.append({"segment": i, "field": "channelNum,segmentNumInChannel", "message": message})
+
+    external_ids: set[tuple[str, str]] = set()
+    indexes: defaultdict[str, int] = defaultdict(int)
+    positions: defaultdict[tuple[int, str], int] = defaultdict(int)
+    totals: defaultdict[tuple[int, str], int] = defaultdict(int)
+    removed = []
+    for slot in existing:
+        if not append and slot.segment_id in targets:
+            removed.append(slot)
             continue
+        external_ids.add((slot.layout, slot.external_slot_id))
+        indexes[slot.layout] = max(indexes[slot.layout], slot.slot_index)
+        group = (slot.segment_id, slot.layout)
+        positions[group] = max(positions[group], slot.segment_position)
+        totals[group] += slot.num_leds
 
-        target_segments.append(segment)
-        for slot_index, slot_in in enumerate(segment_in["slots"], start=1):
-            external_slot_id = slot_in["external_slot_id"]
-            duplicate = new_external_ids.get(external_slot_id)
-            if duplicate is not None:
-                errors.append(
-                    {
-                        "segment": segment_index,
-                        "slot": slot_index,
-                        "field": "externalSlotId",
-                        "message": (
-                            "Duplicate externalSlotId also used at segment "
-                            f"{duplicate[0]}, slot {duplicate[1]}."
-                        ),
-                    }
-                )
-            else:
-                new_external_ids[external_slot_id] = (segment_index, slot_index)
-            led_totals[segment.id] += slot_in["num_leds"]
-
-    target_segment_ids = {segment.id for segment in target_segments}
-    for segment in target_segments:
-        total_leds = led_totals[segment.id]
-        if total_leds > segment.led_count:
-            errors.append(
-                {
-                    "field": "numLeds",
-                    "message": (
-                        f"Total slot LEDs ({total_leds}) for ch "
-                        f"{segment.channel_num} / seg "
-                        f"{segment.segment_num_in_channel} exceeds segment "
-                        f"capacity of {segment.led_count} LEDs."
-                    ),
-                }
-            )
-
-    unaffected_slots = list(
-        db.scalars(
-            select(FireflySlot).where(
-                FireflySlot.device_id == device_id,
-                FireflySlot.segment_id.not_in(target_segment_ids),
-            )
-        )
-    )
-    unaffected_external_ids = {slot.external_slot_id for slot in unaffected_slots}
-    for external_slot_id, (segment_index, slot_index) in new_external_ids.items():
-        if external_slot_id in unaffected_external_ids:
-            errors.append(
-                {
-                    "segment": segment_index,
-                    "slot": slot_index,
-                    "field": "externalSlotId",
-                    "message": (
-                        f"externalSlotId '{external_slot_id}' is already used "
-                        "outside the loaded dynamic segments."
-                    ),
-                }
-            )
+    added = []
+    for i, segment, item in inputs:
+        for layout, field in (("main", "slots"), ("alt", "alt_slots")):
+            group = (segment.id, layout)
+            for j, row in enumerate(item.get(field, []), start=1):
+                external_id = row["external_slot_id"]
+                if (layout, external_id) in external_ids:
+                    errors.append({
+                        "segment": i, "layout": layout, "slot": j, "field": "externalSlotId",
+                        "message": f"externalSlotId '{external_id}' is already used in {layout}.",
+                    })
+                external_ids.add((layout, external_id))
+                totals[group] += row["num_leds"]
+                positions[group] += 1
+                indexes[layout] += 1
+                added.append(FireflySlot(
+                    device_id=device_id, segment_id=segment.id, layout=layout,
+                    external_slot_id=external_id, label=external_id, num_leds=row["num_leds"],
+                    segment_position=positions[group], slot_index=indexes[layout],
+                ))
+            if totals[group] > segment.led_count:
+                errors.append({
+                    "segment": i, "layout": layout, "field": "numLeds",
+                    "message": f"Total slot LEDs ({totals[group]}) exceeds segment capacity "
+                               f"of {segment.led_count} LEDs.",
+                })
 
     if errors:
         raise ValidationFailedError(
@@ -436,46 +409,20 @@ def replace_dynamic_segments(
             details={"errors": errors},
         )
 
-    existing_slots = list(
-        db.scalars(select(FireflySlot).where(FireflySlot.device_id == device_id))
-    )
-    for slot in existing_slots:
-        if slot.segment_id in target_segment_ids:
-            db.delete(slot)
-    db.flush()
-
-    target_segment_by_key = {
-        (segment.channel_num, segment.segment_num_in_channel): segment
-        for segment in target_segments
-    }
-    temp_slot_index = max((slot.slot_index for slot in existing_slots), default=0) + 1
-    new_slots: list[FireflySlot] = []
-    for segment_in in segments_in:
-        segment = target_segment_by_key.get(
-            (segment_in["channel_num"], segment_in["segment_num_in_channel"])
-        )
-        if segment is None:
-            continue
-        for position, slot_in in enumerate(segment_in["slots"], start=1):
-            new_slots.append(
-                FireflySlot(
-                    device_id=device_id,
-                    segment_id=segment.id,
-                    slot_index=temp_slot_index,
-                    external_slot_id=slot_in["external_slot_id"],
-                    label=slot_in["external_slot_id"],
-                    segment_position=position,
-                    num_leds=slot_in["num_leds"],
-                )
-            )
-            temp_slot_index += 1
-    db.add_all(new_slots)
     try:
+        for slot in removed:
+            db.delete(slot)
         db.flush()
-        _compact_slot_indexes(db, device_id)
-        db.commit()
+        db.add_all(added)
+        db.flush()
+        for layout in {slot.layout for slot in removed}:
+            _compact_slot_indexes(db, device_id, layout)
+        db.flush()
+        if commit:
+            db.commit()
     except IntegrityError as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         raise ConflictError(
             "Dynamic slot layout violates a database constraint.",
             error_code="dynamic_slot_layout_conflict",
@@ -497,7 +444,7 @@ def update(
             segment=segment,
             segment_position=slot.segment_position,
             num_leds=data.num_leds,
-            siblings=list(segment.slots),
+            siblings=[s for s in segment.slots if s.layout == slot.layout],
             exclude_slot_id=slot.id,
         )
     slot.external_slot_id = data.external_slot_id
@@ -521,5 +468,5 @@ def delete(db: Session, device_id: int, slot_id: int) -> None:
     _ensure_static_segment(slot.segment)
     db.delete(slot)
     db.flush()
-    _compact_slot_indexes(db, device_id)
+    _compact_slot_indexes(db, device_id, slot.layout)
     db.commit()

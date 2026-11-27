@@ -15,7 +15,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import delete
 from sqlalchemy.orm import Session, sessionmaker
 
-from firefly_api.db.models import FireflyEvent
+from firefly_api.db.models import BatterySample, FireflyEvent
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +67,12 @@ class RetentionJob:
             result = session.execute(
                 delete(FireflyEvent).where(FireflyEvent.created_at < cutoff)
             )
+            samples = session.execute(delete(BatterySample).where(BatterySample.received_at < cutoff))
             session.commit()
-            deleted = result.rowcount or 0
+            deleted = (result.rowcount or 0) + (samples.rowcount or 0)
             if deleted:
                 logger.info(
-                    "Retention purge deleted %d firefly_events rows older than %s",
+                    "Retention purge deleted %d historical rows older than %s",
                     deleted,
                     cutoff.isoformat(),
                 )
