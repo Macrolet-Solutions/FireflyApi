@@ -306,7 +306,7 @@ export function SlotsTab({ deviceId }: Props) {
       notifications.show({
         color: "teal",
         title: "All slots removed",
-        message: "Reinitialize the device to apply the change.",
+        message: "Choose Start task on the idle device to apply the change.",
       });
     } catch (error) {
       notifications.show({

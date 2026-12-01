@@ -218,7 +218,7 @@ Registration requests from the device are preemptive and must be accepted from e
 
 The actor then validates the registration:
 
-- If the request's interface version does not match the configured `firefly_interface_version`, the actor publishes a registration error response with a descriptive `error-descr`, sets `status = register_error`, and remains in `offline`. It does not transition to `waiting_ack`. The device can recover only by sending another registration with a matching version.
+- Each configured device selects its own MQTT topic version via `cmd/ptm/register-req/{version}`. The actor replies and sends subsequent commands in that namespace; other-version ACKs, errors and keepalives for that device are ignored. A fresh registration can change the namespace. `firefly_interface_version` is only the fallback before first registration (e.g. for reset). Reported firmware is informational; accepting a topic version does not translate incompatible payload formats.
 - If `firefly_led_states` is empty, the actor cannot produce a valid registration response. It publishes a registration error response with `error-descr` indicating that no LED states are configured, sets `status = register_error`, and remains in `offline`. The device can recover only after the operator configures at least one LED state and the device retries registration.
 - Otherwise the actor publishes the registration response with the configured segments and LED states, sets `status` based on subsequent transitions (see §5.3 state machine), and transitions to `waiting_ack` with `pending_command.command_type = register_response`.
 

@@ -168,6 +168,8 @@ class FireflyDeviceActor(pykka.ThreadingActor):
     ) -> None:
         super().__init__()
         self._config = config
+        # A manual reset can be sent before the first registration.
+        self._interface_version = settings.firefly_interface_version
         self._settings = settings
         self._publisher = publisher
         self._event_log: EventLog = event_log or NullEventLog()
@@ -227,6 +229,9 @@ class FireflyDeviceActor(pykka.ThreadingActor):
     # ----------------------------------------------------- dispatch ----
 
     def on_receive(self, message: dict[str, Any]) -> Any:
+        if "topic_version" in message and message["topic_version"] != self._interface_version:
+            logger.debug("Ignoring %s on wrong topic version for %s", message["type"], self._config.device_name)
+            return None
         msg_type = message.get("type")
         handler = _DISPATCH.get(msg_type)
         if handler is None:
@@ -359,21 +364,13 @@ class FireflyDeviceActor(pykka.ThreadingActor):
             )
 
         self._clear_session()
+        self._interface_version = request_version
         self.firmware_version = request.firmware_version
         self.mac_address = request.device_mac
 
         if not self._config.registration_segments:
             self._publish_registration_error("No segments configured for this device.")
             self._set_state(StateMachine.OFFLINE, ActorStatus.AWAITING_SEGMENTS)
-            return
-
-        # Version mismatch -> register_error.
-        if request_version != self._settings.firefly_interface_version:
-            self._publish_registration_error(
-                f"Unsupported interface version {request_version}; expected "
-                f"{self._settings.firefly_interface_version}."
-            )
-            self._set_state(StateMachine.OFFLINE, ActorStatus.REGISTER_ERROR)
             return
 
         # Empty LED states -> register_error.
@@ -393,7 +390,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
             "states": [s.model_dump(by_alias=True) for s in self._config.registration_states],
         }
         topic = register_resp_topic(
-            self._settings.firefly_interface_version, self._config.device_name
+            self._interface_version, self._config.device_name
         )
         event_id = self._publish_with_new_event_id(topic, base_payload)
         self._record(
@@ -423,7 +420,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
             "states": [],
         }
         topic = register_resp_topic(
-            self._settings.firefly_interface_version, self._config.device_name
+            self._interface_version, self._config.device_name
         )
         self._publish(topic, payload)
         self._record(
@@ -646,7 +643,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         if message.get("turn_off_rest"):
             base_payload["turn-off-rest"] = True
         topic = update_slot_state_topic(
-            self._settings.firefly_interface_version, self._config.device_name
+            self._interface_version, self._config.device_name
         )
         event_id = self._publish_with_new_event_id(topic, base_payload)
         self._record(
@@ -682,7 +679,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
             "pattern-value": message.get("pattern_value", 0),
         }
         topic = update_all_slots_topic(
-            self._settings.firefly_interface_version, self._config.device_name
+            self._interface_version, self._config.device_name
         )
         event_id = self._publish_with_new_event_id(topic, base_payload)
         self._record(
@@ -781,7 +778,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
             topic_fn = update_subslot_topic
         else:
             topic_fn = release_slots_topic
-        topic = topic_fn(self._settings.firefly_interface_version, self._config.device_name)
+        topic = topic_fn(self._interface_version, self._config.device_name)
         timeout = message.get("timeout_ms") or self._settings.ack_timeout_ms
         event_id = self._publish_with_new_event_id(topic, payload)
         self._record(command.value + "_sent", event_id, task_id=self.current_task_id,
@@ -812,7 +809,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         # traceability only (no ACK is expected).
         event_id = str(uuid.uuid4())
         topic = reset_topic(
-            self._settings.firefly_interface_version, self._config.device_name
+            self._interface_version, self._config.device_name
         )
         self._publish(topic, {})
         self._record(EventType.RESET_SENT, event_id=event_id, payload_json={})
@@ -898,7 +895,7 @@ class FireflyDeviceActor(pykka.ThreadingActor):
         base_payload = {"task-id": task_id, **(compact if compact is not None else
                         {"num-slots": len(layouts.main), **layouts.explicit()})}
         topic = (compact_slots_topic if compact is not None else init_slots_topic)(
-            self._settings.firefly_interface_version, self._config.device_name
+            self._interface_version, self._config.device_name
         )
         event_id = self._publish_with_new_event_id(topic, base_payload)
         self._record(

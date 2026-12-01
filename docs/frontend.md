@@ -200,7 +200,7 @@ For a new installation, configure the system in this order:
 5. Configure the physical segments for each device.
 6. Configure static slots where the layout is fixed.
 7. Reset devices after LED state or segment changes.
-8. Reinitialize devices after slot changes.
+8. Choose **Start task** on each affected idle device after slot changes.
 9. Use Manual Test to verify the physical lights.
 10. Use Dashboard and Event Log to confirm the system is healthy.
 
@@ -300,13 +300,13 @@ Important actions:
 
 | Action | Use when | What happens |
 |---|---|---|
-| Reinitialize | The device is registered and idle. | Starts a task with the configured slots after ACK. |
+| Start task | The device is registered and idle. | Starts a task with the configured slots after ACK. |
 | Release slots | The tour is complete and a task is active. | Confirm to turn off both maps and any compartment projection. Only a matching ACK ends the task; the controller stays online without rebooting. |
 | Reset device | LED states or segments changed, or the controller needs a restart. | The controller resets and registers again. |
 | Stop actor | Support or maintenance is isolating a runtime issue. | The service stops managing that device until restarted. |
 | Start actor | The actor was stopped. | The service resumes managing that device. |
 
-For normal users, the most common actions are Reset device and Reinitialize.
+For normal users, the most common actions are **Reset device** and **Start task**.
 
 Read **Last keepalive received** as a reception time, not the measurement time. The latest keepalive can report free memory (bytes), voltage (V), charge (%), consumed energy (Wh) and the device-reported task ID. A missing value is unknown, not zero. The reported ID is diagnostic; only **Service task ID** identifies the task accepted by the service. In **Battery history**, select Charge or Voltage and browse 24-hour windows; gaps are missing readings, not battery drops.
 
@@ -376,9 +376,9 @@ Fields:
 | Position | Order of the slot inside the segment. |
 | Number of LEDs | How many LEDs are assigned to this slot. |
 
-After adding, editing, deleting, or importing static slots, reinitialize the registered, idle device. If a tour is underway, coordinate its completion and release it first.
+After adding, editing, deleting, or importing static slots, choose **Start task** on the registered, idle device. If a tour is underway, coordinate its completion and release it first.
 
-Use **Remove all slots** to clear every slot from the selected device after confirmation, including static and dynamic slots hidden by the current segment filter. Segments and other devices are unchanged. This cannot be undone; export a backup first if needed, then reinitialize the device after removal.
+Use **Remove all slots** to clear every slot from the selected device after confirmation, including static and dynamic slots hidden by the current segment filter. Segments and other devices are unchanged. This cannot be undone; export a backup first if needed, then choose **Start task** after removal.
 
 **Export XLSX** includes both layouts, regardless of filter. Keep the final `layout` column (`main` or `alt`) on import. Older six-column files without it are read as `main`. **Import XLSX replaces the whole device's slot list**, not just the visible rows or one layout: include both maps to keep them and review the confirmation before continuing.
 
@@ -529,7 +529,7 @@ Different changes require different follow-up actions.
 | Device display name or description | No controller action required. |
 | LED state changes | Reset affected devices. |
 | Segment changes | Reset affected devices. |
-| Static slot changes | Reinitialize affected device. |
+| Static slot changes | Choose **Start task** on the affected idle device. |
 | Dynamic layout loaded by warehouse system | The system sends the new layout automatically. |
 | Command preset changes | No controller action required. |
 
@@ -538,7 +538,7 @@ A useful rule of thumb:
 | If you changed... | Then... |
 |---|---|
 | The physical layout or LED behaviors | Reset the device. |
-| The slots inside an existing layout | Reinitialize the device. |
+| The slots inside an existing layout | Choose **Start task** on the idle device. |
 | Broker communication settings | Restart the service. |
 
 ## Troubleshooting Guide
@@ -564,7 +564,7 @@ A useful rule of thumb:
 7. Export static slot layouts after commissioning and keep the files as backups.
 8. Use Manual Test before involving the warehouse integration.
 9. Use Dashboard first for a quick health check, then Event Log for detail.
-10. After changes, apply the right action: restart service, reset device, or reinitialize device.
+10. After changes, apply the right action: restart the service, reset the device, or choose **Start task**.
 
 ## Change History
 

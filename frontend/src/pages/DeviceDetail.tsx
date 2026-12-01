@@ -95,7 +95,7 @@ export function DeviceDetail() {
   const handleReinit = () =>
     doAction(
       reinit.mutateAsync({ deviceId: device.id }),
-      "Slots reinitialized",
+      "Task started. You can now send a manual test.",
     );
   const handleReset = async () => {
     setResetOpen(false);
@@ -150,14 +150,14 @@ export function DeviceDetail() {
           </Stack>
 
           <AdminOnly><Group>
-            <Tooltip label="Start a task with the configured slots on a registered, idle device.">
+            <Tooltip label="Start a task using this device’s configured slots.">
               <Button
                 variant="default"
                 leftSection={<IconRefresh size={16} />}
                 onClick={handleReinit}
                 loading={reinit.isPending}
               >
-                Reinitialize
+                Start task
               </Button>
             </Tooltip>
             <Button variant="light" color="orange" loading={release.isPending}

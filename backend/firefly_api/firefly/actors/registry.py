@@ -68,7 +68,9 @@ class ActorRegistry:
             return
         self._mqtt.set_message_handler(self._on_inbound)
         self._mqtt.subscribe(REGISTER_REQ_SUBSCRIPTION)
-        for sub in device_subscriptions(self._settings.firefly_interface_version):
+        # A device may change its topic version without restarting the MQTT client.
+        # Actors filter the version before handling ACK, error or telemetry.
+        for sub in device_subscriptions("+"):
             self._mqtt.subscribe(sub)
         self._spawn_actors_for_all_devices()
         self._started = True
@@ -167,7 +169,7 @@ class ActorRegistry:
                 from firefly_api.firefly.protocol import AckIn
 
                 ack = AckIn.model_validate_json(payload)
-                actor.tell({"type": "ack", "event_id": ack.event_id})
+                actor.tell({"type": "ack", "event_id": ack.event_id, "topic_version": parsed.version})
             elif parsed.kind is InboundTopicKind.ERROR:
                 from firefly_api.firefly.protocol import ErrorIn
 
@@ -175,6 +177,7 @@ class ActorRegistry:
                 actor.tell(
                     {
                         "type": "error",
+                        "topic_version": parsed.version,
                         "event_id": err.event_id,
                         "error_code": err.error_code,
                         "error_descr": err.error_descr,
@@ -183,7 +186,8 @@ class ActorRegistry:
             elif parsed.kind is InboundTopicKind.KEEPALIVE:
                 received_at = datetime.now(timezone.utc)
                 telemetry = KeepaliveIn.model_validate_json(payload or b"{}")
-                actor.tell({"type": "keepalive", "telemetry": telemetry, "received_at": received_at})
+                actor.tell({"type": "keepalive", "topic_version": parsed.version,
+                            "telemetry": telemetry, "received_at": received_at})
         except ValidationError as exc:
             logger.warning(
                 "Malformed payload on topic %s; ignoring: %s", topic, exc

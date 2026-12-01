@@ -197,7 +197,7 @@ def test_registration_ack_leaves_actor_idle_without_task(
     assert publisher.topics() == [f"ff/{VERSION}/{DEVICE}/register-resp"]
 
 
-def test_registration_version_mismatch_sets_register_error(
+def test_registration_learns_topic_version_for_response_and_subsequent_commands(
     publisher: FakePublisher, settings: RuntimeSettings
 ) -> None:
     ref = _start(publisher, settings)
@@ -213,11 +213,11 @@ def test_registration_version_mismatch_sets_register_error(
     )
     _wait_until(lambda: any("register-resp" in t for t in publisher.topics()))
     resp = publisher.last_payload("/register-resp")
-    assert resp["is-error"] is True
-    assert "v99.99" in resp["error-descr"]
-    snap = _snap(ref)
-    assert snap["status"] == ActorStatus.REGISTER_ERROR.value
-    assert snap["fsm"] == StateMachine.OFFLINE.value
+    assert resp["is-error"] is False
+    assert f"ff/v99.99/{DEVICE}/register-resp" in publisher.topics()
+    ref.ask({"type": "ack", "event_id": resp["event-id"]}, timeout=2)
+    submit_command(ref, "submit_reinitialize")
+    assert f"ff/v99.99/{DEVICE}/init-slots" in publisher.topics()
 
 
 def test_registration_with_no_led_states_sets_register_error(

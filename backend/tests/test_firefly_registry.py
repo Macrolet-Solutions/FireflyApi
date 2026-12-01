@@ -124,9 +124,7 @@ def test_start_all_subscribes_and_spawns_actors(
     reg.start_all()
     try:
         assert REGISTER_REQ_SUBSCRIPTION in mqtt.subscriptions
-        assert f"ptm/{VERSION}/+/ack" in mqtt.subscriptions
-        assert f"ptm/{VERSION}/+/error" in mqtt.subscriptions
-        assert f"ptm/{VERSION}/+/keepalive" in mqtt.subscriptions
+        assert {"ptm/+/+/ack", "ptm/+/+/error", "ptm/+/+/keepalive"} <= set(mqtt.subscriptions)
         assert set(reg.device_names()) == {"FF01", "FF02"}
         for name in reg.device_names():
             assert _snap(reg.get_actor(name))["current_task_id"] is None
@@ -197,9 +195,13 @@ def test_ack_routed_by_device_name_in_topic(
         _seed_two_devices(db)
     reg.start_all()
     try:
-        for name in ("FF01", "FF02"):
-            mqtt.register_device(VERSION, name)
+        for name, version in (("FF01", VERSION), ("FF02", "v01.05")):
+            mqtt.register_device(version, name)
             assert _snap(reg.get_actor(name))["pending_command_type"] == "register_response"
+            assert f"ff/{version}/{name}/register-resp" in mqtt.topics()
+        second = mqtt.last_payload("/FF02/register-resp")["event-id"]
+        mqtt.inject(ack_topic(VERSION, "FF02"), json.dumps({"event-id": second}).encode())
+        assert _snap(reg.get_actor("FF02"))["pending_event_id"] == second
         event_id = mqtt.last_payload("/FF01/register-resp")["event-id"]
         ack_payload = json.dumps({"event-id": event_id}).encode("utf-8")
         mqtt.inject(ack_topic(VERSION, "FF01"), ack_payload)
